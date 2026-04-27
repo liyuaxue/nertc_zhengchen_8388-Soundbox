@@ -120,16 +120,29 @@ NertcAfeWakeWord::~NertcAfeWakeWord() {
     {
         nertc_wakeup_destory(nertc_wake_word_);
     }
+    if (owns_models_ && models_ != nullptr) {
+        esp_srmodel_deinit(models_);
+        models_ = nullptr;
+        owns_models_ = false;
+    }
 
     vEventGroupDelete(event_group_);
 }
 
 bool NertcAfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
-    if(models_list == nullptr)
-    {
+    codec_ = codec;
+    if (models_list == nullptr) {
+        models_ = esp_srmodel_init("model");
+        owns_models_ = true;
+    } else {
+        models_ = models_list;
+        owns_models_ = false;
+    }
+    if (models_ == nullptr || models_->num == -1) {
+        ESP_LOGE(TAG, "Failed to load SR models for NERTC wake word");
         return false;
     }
-    codec_ = codec;
+
     nertc_wakeup_sdk_config_t config;
     nertc_wakeup_sdk_event_handle_t handle =
     {
@@ -167,12 +180,22 @@ bool NertcAfeWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list
         config.appkey = nullptr;
         config.custom_config = nullptr;
     }
-    config.models_list = models_list;
+    config.models_list = models_;
     nertc_wake_word_ = nertc_wakeup_create(&config);
+    if (nertc_wake_word_ == nullptr) {
+        ESP_LOGE(TAG, "nertc_wakeup_create failed");
+        return false;
+    }
 #if defined(CONFIG_USE_AUDIO_CODEC_ENCODE_OPUS)
-    nertc_wakeup_init(nertc_wake_word_, 1, 0);
+    if (nertc_wakeup_init(nertc_wake_word_, 1, 0) != 0) {
+        ESP_LOGE(TAG, "nertc_wakeup_init failed");
+        return false;
+    }
 #else
-    nertc_wakeup_init(nertc_wake_word_, 1, 0);
+    if (nertc_wakeup_init(nertc_wake_word_, 1, 0) != 0) {
+        ESP_LOGE(TAG, "nertc_wakeup_init failed");
+        return false;
+    }
 #endif
     return true;
 }

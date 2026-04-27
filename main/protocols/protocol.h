@@ -10,6 +10,7 @@
 struct AudioStreamPacket {
     int sample_rate = 0;
     int frame_duration = 0;
+    int channels = 1;
     uint32_t timestamp = 0;
     std::vector<uint8_t> payload;
 #if CONFIG_CONNECTION_TYPE_NERTC

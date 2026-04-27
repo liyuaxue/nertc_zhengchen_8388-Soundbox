@@ -12,6 +12,8 @@
 #include "mcp_server.h"
 #include "assets.h"
 #include "settings.h"
+#include "led/rgb_lighting_led.h"
+#include "boards/zhengchen-qudou/wt2605c_bluetooth_controller.h"
 #ifdef HAVE_LVGL
 #include "display/lcd_display.h"
 #endif
@@ -22,6 +24,7 @@
 #include <driver/gpio.h>
 #include <arpa/inet.h>
 #include <font_awesome.h>
+#include <esp_random.h>
 
 #include <esp32_camera.h>
 #include <mbedtls/base64.h>
@@ -290,7 +293,10 @@ void Application::DismissAlert() {
 
 void Application::ToggleChatState() {
 #ifdef CONFIG_USE_MUSIC_PLAYER
-    MusicPlayer::GetInstance().InterruptPlay();
+    // Avoid turning off user-controlled RGB when no music/white-noise session is active.
+    if (MusicPlayer::IsMusicUIActive()) {
+        MusicPlayer::GetInstance().InterruptPlay();
+    }
 #endif
     if (device_state_ == kDeviceStateActivating) {
         SetDeviceState(kDeviceStateIdle);
@@ -312,6 +318,7 @@ void Application::ToggleChatState() {
 
     if (device_state_ == kDeviceStateIdle) {
         Schedule([this]() {
+            Wt2605cBluetoothController::PauseForAiWakeup();
             if (!protocol_->IsAudioChannelOpened()) {
                 SetDeviceState(kDeviceStateConnecting);
                 if (!protocol_->OpenAudioChannel()) {
@@ -414,12 +421,21 @@ void Application::Start() {
     
     SetDeviceState(kDeviceStateStarting);
 
-    #ifdef HAVE_LVGL
-    auto lcd_display = dynamic_cast<LcdDisplay*>(display);
-    if (lcd_display != nullptr && !lcd_display->GetTextMode()) {
-        display->SetEmotion("error");
+    // Boot effect: pick a random RGB mode during initialization.
+    if (auto* rgb_led = dynamic_cast<RgbLightingLed*>(board.GetLed())) {
+        static const rgb_lighting_mode_t kBootModes[] = {
+            RGB_LIGHTING_MODE_RAINBOW_FLOW,
+            RGB_LIGHTING_MODE_BREATHE,
+            RGB_LIGHTING_MODE_THEATER_CHASE,
+            RGB_LIGHTING_MODE_COMET_RAINBOW,
+            RGB_LIGHTING_MODE_LARSON,
+            RGB_LIGHTING_MODE_CONFETTI
+        };
+        const uint32_t idx = esp_random() % (sizeof(kBootModes) / sizeof(kBootModes[0]));
+        rgb_led->SetMode(kBootModes[idx]);
+        rgb_led->SetPower(true);
+        boot_rgb_active_ = true;
     }
-    #endif
 
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
@@ -439,6 +455,11 @@ void Application::Start() {
     callbacks.on_vad_change = [this](bool speaking) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
+#ifdef CONFIG_USE_MUSIC_PLAYER
+    callbacks.on_playback_level = [](uint8_t level_0_255) {
+        MusicPlayer::GetInstance().OnAudioLevel(level_0_255);
+    };
+#endif
     audio_service_.SetCallbacks(callbacks);
 
     // Start the main event loop task with priority 3
@@ -558,7 +579,6 @@ void Application::Start() {
                 // Check if there's an active timer waiting for response after "llm image sent"
                 bool has_active_timer = false;
             if (llm_image_sent_timer_handle_ != nullptr) {
-                int64_t timer_time = esp_timer_get_time();
                 if (esp_timer_is_active(llm_image_sent_timer_handle_)) {
                     has_active_timer = true;
                     esp_timer_stop(llm_image_sent_timer_handle_);
@@ -736,6 +756,13 @@ void Application::Start() {
     });
     bool protocol_started = protocol_->Start();
 
+    if (boot_rgb_active_) {
+        if (auto* rgb_led = dynamic_cast<RgbLightingLed*>(board.GetLed())) {
+            rgb_led->SetPower(false);
+        }
+        boot_rgb_active_ = false;
+    }
+
     SystemInfo::PrintHeapStats();
     SetDeviceState(kDeviceStateIdle);
 
@@ -840,6 +867,7 @@ void Application::OnWakeWordDetected() {
     }
 
     if (device_state_ == kDeviceStateIdle) {
+        Wt2605cBluetoothController::PauseForAiWakeup();
 #ifdef CONFIG_USE_MUSIC_PLAYER
         MusicPlayer::GetInstance().InterruptPlay();
 #endif
@@ -911,35 +939,51 @@ void Application::SetDeviceState(DeviceState state) {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
     auto led = board.GetLed();
-    led->OnStateChanged();
+    if (led) {
+        led->OnStateChanged();
+    } else {
+        ESP_LOGW(TAG, "SetDeviceState: led is null (state=%s)", STATE_STRINGS[device_state_]);
+    }
     switch (state) {
         case kDeviceStateStarting: {
-            display->SetStatus(Lang::Strings::INITIALIZING);
-            display->SetEmotion("error");
+            if (display) {
+                display->SetStatus(Lang::Strings::INITIALIZING);
+                display->SetEmotion("error");
+            } else {
+                ESP_LOGW(TAG, "SetDeviceState: display is null in Starting");
+            }
             break;
         }
         case kDeviceStateWifiConfiguring: {
-            display->SetStatus(Lang::Strings::WIFI_CONFIG_MODE);
-            display->SetEmotion("error");
+            if (display) {
+                display->SetStatus(Lang::Strings::WIFI_CONFIG_MODE);
+                display->SetEmotion("error");
+            }
             break;
         }
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
-            display->SetStatus(Lang::Strings::STANDBY);
-            display->SetEmotion("neutral");
-            display->SetChatMessage("system", "");
+            if (display) {
+                display->SetStatus(Lang::Strings::STANDBY);
+                display->SetEmotion("neutral");
+                display->SetChatMessage("system", "");
+            }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
             mic_disabled_for_next_listening_ = false;
             break;
         case kDeviceStateConnecting:
-            display->SetStatus(Lang::Strings::CONNECTING);
-            display->SetEmotion("neutral");
-            display->SetChatMessage("system", "");
+            if (display) {
+                display->SetStatus(Lang::Strings::CONNECTING);
+                display->SetEmotion("neutral");
+                display->SetChatMessage("system", "");
+            }
             break;
             case kDeviceStateListening:
-            display->SetStatus(Lang::Strings::LISTENING);
-            display->SetEmotion("neutral");
+            if (display) {
+                display->SetStatus(Lang::Strings::LISTENING);
+                display->SetEmotion("neutral");
+            }
 
             // Make sure the audio processor is running
             if (!audio_service_.IsAudioProcessorRunning()) {
@@ -956,7 +1000,9 @@ void Application::SetDeviceState(DeviceState state) {
             }
             break;
         case kDeviceStateSpeaking:
-            display->SetStatus(Lang::Strings::SPEAKING);
+            if (display) {
+                display->SetStatus(Lang::Strings::SPEAKING);
+            }
             mic_disabled_for_next_listening_ = false;
 
             if (listening_mode_ != kListeningModeRealtime) {
@@ -967,7 +1013,9 @@ void Application::SetDeviceState(DeviceState state) {
             // audio_service_.ResetDecoder();
             break;
         case kDeviceStateActivating: {
-            display->SetEmotion("error");
+            if (display) {
+                display->SetEmotion("error");
+            }
             break;
         }
         default:

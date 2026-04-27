@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <algorithm>
 #include <cstring>
 
 #if CONFIG_USE_AUDIO_PROCESSOR
@@ -23,6 +24,54 @@
 #define TAG "AudioService"
 
 #define OPUS_FRAME_DURATION_MS 60
+
+namespace {
+void AdaptChannelsForOutput(std::vector<int16_t>& pcm, int input_channels, int output_channels) {
+    if (pcm.empty() || input_channels <= 0 || output_channels <= 0 || input_channels == output_channels) {
+        return;
+    }
+
+    // 仅处理常见 1/2 声道转换，其他情况保持原样避免误处理。
+    if (input_channels == 1 && output_channels == 2) {
+        std::vector<int16_t> stereo;
+        stereo.resize(pcm.size() * 2);
+        for (size_t i = 0, j = 0; i < pcm.size(); ++i, j += 2) {
+            stereo[j] = pcm[i];
+            stereo[j + 1] = pcm[i];
+        }
+        pcm = std::move(stereo);
+    } else if (input_channels == 2 && output_channels == 1) {
+        std::vector<int16_t> mono;
+        mono.resize(pcm.size() / 2);
+        for (size_t i = 0, j = 0; i < mono.size() && j + 1 < pcm.size(); ++i, j += 2) {
+            mono[i] = static_cast<int16_t>((static_cast<int32_t>(pcm[j]) + static_cast<int32_t>(pcm[j + 1])) / 2);
+        }
+        pcm = std::move(mono);
+    }
+}
+
+std::unique_ptr<WakeWord> CreateWakeWordFromKconfig() {
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
+#if CONFIG_USE_CUSTOM_WAKE_WORD
+#if CONFIG_CONNECTION_TYPE_NERTC
+    return std::make_unique<NertcAfeWakeWord>();
+#else
+    return std::make_unique<CustomWakeWord>();
+#endif
+#elif CONFIG_USE_AFE_WAKE_WORD
+    return std::make_unique<AfeWakeWord>();
+#else
+    return nullptr;
+#endif
+#else
+#if CONFIG_USE_ESP_WAKE_WORD
+    return std::make_unique<EspWakeWord>();
+#else
+    return nullptr;
+#endif
+#endif
+}
+} // namespace
 
 AudioService::AudioService() {
     event_group_ = xEventGroupCreate();
@@ -63,10 +112,35 @@ void AudioService::Initialize(AudioCodec* codec) {
     ResetOpusParameters();
 #endif
     codec_ = codec;
+
+    /* 无 codec 时仅做最小初始化，便于先调试其他功能 */
+    if (!codec_) {
+        opus_decoder_ = std::make_unique<OpusDecoderWrapper>(24000, 1, opus_frame_duration());
+        decoder_channels_ = 1;
+#ifndef CONFIG_USE_AUDIO_CODEC_ENCODE_OPUS
+        opus_encoder_ = std::make_unique<OpusEncoderWrapper>(16000, 1, opus_frame_duration());
+        opus_encoder_->SetComplexity(0);
+#endif
+        esp_timer_create_args_t audio_power_timer_args = {
+            .callback = [](void* arg) {
+                AudioService* audio_service = (AudioService*)arg;
+                audio_service->CheckAndUpdateAudioPowerState();
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "audio_power_timer",
+            .skip_unhandled_events = true,
+        };
+        esp_timer_create(&audio_power_timer_args, &audio_power_timer_);
+        ESP_LOGI(TAG, "AudioService initialized without codec (no audio hardware)");
+        return;
+    }
+
     codec_->Start();
 
     /* Setup the audio codec */
     opus_decoder_ = std::make_unique<OpusDecoderWrapper>(codec->output_sample_rate(), 1, opus_frame_duration());
+    decoder_channels_ = 1;
 #ifdef CONFIG_USE_AUDIO_CODEC_ENCODE_OPUS
     opus_decoder2_ = std::make_unique<OpusDecoderWrapper>(16000, 1, 20);
 #else
@@ -107,6 +181,20 @@ void AudioService::Initialize(AudioCodec* codec) {
         .skip_unhandled_events = true,
     };
     esp_timer_create(&audio_power_timer_args, &audio_power_timer_);
+
+    // Fallback path: when assets are not applied (e.g. FLASH_NONE_ASSETS),
+    // still create wake word implementation by Kconfig so initialization can
+    // later load SR models directly from "model" partition.
+    if (!wake_word_) {
+        wake_word_ = CreateWakeWordFromKconfig();
+        if (wake_word_) {
+            wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
+                if (callbacks_.on_wake_word_detected) {
+                    callbacks_.on_wake_word_detected(wake_word);
+                }
+            });
+        }
+    }
 }
 
 void AudioService::Start() {
@@ -207,6 +295,9 @@ void AudioService::OnAudioInputDecodeForWakeWord() {
 
 bool AudioService::ReadAudioData(std::vector<uint8_t>& data, int sample_rate, int samples) {
     auto codec = Board::GetInstance().GetAudioCodec();
+    if (!codec) {
+        return false;
+    }
     if (!codec->input_enabled()) {
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
         codec_->EnableInput(true);
@@ -226,6 +317,9 @@ bool AudioService::ReadAudioData(std::vector<uint8_t>& data, int sample_rate, in
 #endif
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+    if (!codec_) {
+        return false;
+    }
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -298,6 +392,10 @@ void AudioService::AudioInputTask() {
 #else
         /* Used for audio testing in NetworkConfiguring mode by clicking the BOOT button */
         if (bits & AS_EVENT_AUDIO_TESTING_RUNNING) {
+            if (!codec_) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
             if (audio_testing_queue_.size() >= AUDIO_TESTING_MAX_DURATION_MS / opus_frame_duration()) {
                 ESP_LOGW(TAG, "Audio testing queue is full, stopping audio testing");
                 EnableAudioTesting(false);
@@ -392,10 +490,23 @@ void AudioService::AudioOutputTask() {
         audio_queue_cv_.notify_all();
         lock.unlock();
 
+        if (!codec_) {
+            continue;  /* 无 codec 时丢弃播放数据 */
+        }
         if (!codec_->output_enabled()) {
             esp_timer_stop(audio_power_timer_);
             esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
             codec_->EnableOutput(true);
+        }
+        // Compute peak-based audio level for audio-reactive lighting.
+        if (callbacks_.on_playback_level) {
+            int32_t peak = 0;
+            for (const auto& s : task->pcm) {
+                int32_t a = (s >= 0) ? static_cast<int32_t>(s) : -static_cast<int32_t>(s);
+                if (a > peak) peak = a;
+            }
+            uint8_t level = static_cast<uint8_t>((static_cast<uint32_t>(peak) * 255u) / 32768u);
+            callbacks_.on_playback_level(level);
         }
         codec_->OutputData(task->pcm);
 
@@ -438,15 +549,20 @@ void AudioService::OpusCodecTask() {
             task->type = kAudioTaskTypeDecodeToPlaybackQueue;
             task->timestamp = packet->timestamp;
 
-            SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
+            SetDecodeSampleRate(packet->sample_rate, packet->channels, packet->frame_duration);
             int payload_size = packet->payload.size();
+            task->channels = packet->channels > 0 ? packet->channels : 1;
             if (opus_decoder_->Decode(std::move(packet->payload), task->pcm)) {
-                // Resample if the sample rate is different
-                if (opus_decoder_->sample_rate() != codec_->output_sample_rate()) {
+                // Resample if the sample rate is different (skip when no codec)
+                if (codec_ && opus_decoder_->sample_rate() != codec_->output_sample_rate()) {
                     int target_size = output_resampler_.GetOutputSamples(task->pcm.size());
                     std::vector<int16_t> resampled(target_size);
                     output_resampler_.Process(task->pcm.data(), task->pcm.size(), resampled.data());
                     task->pcm = std::move(resampled);
+                }
+                if (codec_) {
+                    AdaptChannelsForOutput(task->pcm, task->channels, codec_->output_channels());
+                    task->channels = codec_->output_channels();
                 }
 
                 lock.lock();
@@ -499,15 +615,24 @@ void AudioService::OpusCodecTask() {
     ESP_LOGW(TAG, "Opus codec task stopped");
 }
 
-void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
-    if (opus_decoder_->sample_rate() == sample_rate && opus_decoder_->duration_ms() == frame_duration) {
+void AudioService::SetDecodeSampleRate(int sample_rate, int channels, int frame_duration) {
+    if (channels <= 0) {
+        channels = 1;
+    }
+    if (opus_decoder_->sample_rate() == sample_rate &&
+        decoder_channels_ == channels &&
+        opus_decoder_->duration_ms() == frame_duration) {
         return;
     }
 
     opus_decoder_.reset();
-    opus_decoder_ = std::make_unique<OpusDecoderWrapper>(sample_rate, 1, frame_duration);
+    opus_decoder_ = std::make_unique<OpusDecoderWrapper>(sample_rate, channels, frame_duration);
+    decoder_channels_ = channels;
 
     auto codec = Board::GetInstance().GetAudioCodec();
+    if (!codec) {
+        return;
+    }
     if (opus_decoder_->sample_rate() != codec->output_sample_rate()) {
         ESP_LOGI(TAG, "Resampling audio from %d to %d", opus_decoder_->sample_rate(), codec->output_sample_rate());
         output_resampler_.Configure(opus_decoder_->sample_rate(), codec->output_sample_rate());
@@ -581,7 +706,7 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
 }
 
 void AudioService::EnableWakeWordDetection(bool enable) {
-    if (!wake_word_) {
+    if (!wake_word_ || !codec_) {
         return;
     }
 
@@ -589,6 +714,29 @@ void AudioService::EnableWakeWordDetection(bool enable) {
     if (enable) {
         if (!wake_word_initialized_) {
             if (!wake_word_->Initialize(codec_, models_list_)) {
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
+#if CONFIG_USE_CUSTOM_WAKE_WORD && CONFIG_CONNECTION_TYPE_NERTC
+                // In FLASH_NONE_ASSETS mode, keep NERTC custom wake word as primary.
+                // If SDK init fails, fall back to local Multinet wake word.
+                if (dynamic_cast<NertcAfeWakeWord*>(wake_word_.get()) != nullptr) {
+                    ESP_LOGW(TAG, "NERTC custom wake word init failed, falling back to local custom wake word");
+                    wake_word_ = std::make_unique<CustomWakeWord>();
+                    wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
+                        if (callbacks_.on_wake_word_detected) {
+                            callbacks_.on_wake_word_detected(wake_word);
+                        }
+                    });
+                    if (!wake_word_->Initialize(codec_, models_list_)) {
+                        ESP_LOGE(TAG, "Fallback local custom wake word initialization failed");
+                        return;
+                    }
+                    wake_word_initialized_ = true;
+                    wake_word_->Start();
+                    xEventGroupSetBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+                    return;
+                }
+#endif
+#endif
                 ESP_LOGE(TAG, "Failed to initialize wake word");
                 return;
             }
@@ -614,6 +762,9 @@ void AudioService::EnableWakeWordDetection(bool enable) {
 }
 
 void AudioService::EnableVoiceProcessing(bool enable) {
+    if (!codec_) {
+        return;
+    }
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
     if (enable) {
         if (!audio_processor_initialized_) {
@@ -650,6 +801,9 @@ void AudioService::EnableAudioTesting(bool enable) {
 }
 
 void AudioService::EnableDeviceAec(bool enable) {
+    if (!codec_) {
+        return;
+    }
     ESP_LOGI(TAG, "%s device AEC", enable ? "Enabling" : "Disabling");
     if (!audio_processor_initialized_) {
         audio_processor_->Initialize(codec_, opus_frame_duration(), models_list_);
@@ -679,6 +833,9 @@ void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) {
 }
 
 void AudioService::PlaySound(const std::string_view& ogg) {
+    if (!codec_) {
+        return;
+    }
     if (!codec_->output_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -699,6 +856,7 @@ void AudioService::PlaySound(const std::string_view& ogg) {
     bool seen_head = false;
     bool seen_tags = false;
     int sample_rate = 16000; // 默认值
+    int opus_channels = 1;
 
     while (true) {
         size_t pos = find_page(offset);
@@ -744,12 +902,13 @@ void AudioService::PlaySound(const std::string_view& ogg) {
                     if (pkt_len >= 12) {
                         uint8_t version = pkt_ptr[8];
                         uint8_t channel_count = pkt_ptr[9];
+                        opus_channels = std::max(1, static_cast<int>(channel_count));
                         
                         if (pkt_len >= 16) {
                             // 读取输入采样率 (little-endian)
                             sample_rate = pkt_ptr[12] | (pkt_ptr[13] << 8) | 
                                         (pkt_ptr[14] << 16) | (pkt_ptr[15] << 24);
-                            ESP_LOGI(TAG, "OpusHead: version=%d, channels=%d, sample_rate=%d", 
+                            ESP_LOGI(TAG, "OpusHead: version=%d, channels=%d, sample_rate=%d",
                                    version, channel_count, sample_rate);
                         }
                     }
@@ -768,6 +927,7 @@ void AudioService::PlaySound(const std::string_view& ogg) {
             auto packet = std::make_unique<AudioStreamPacket>();
             packet->sample_rate = sample_rate;
             packet->frame_duration = 60;
+            packet->channels = opus_channels;
             packet->payload.resize(pkt_len);
             std::memcpy(packet->payload.data(), pkt_ptr, pkt_len);
             PushPacketToDecodeQueue(std::move(packet), true);
@@ -793,6 +953,9 @@ void AudioService::ResetDecoder() {
 }
 
 void AudioService::CheckAndUpdateAudioPowerState() {
+    if (!codec_) {
+        return;
+    }
     auto now = std::chrono::steady_clock::now();
     auto input_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_input_time_).count();
     auto output_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_output_time_).count();
@@ -827,6 +990,7 @@ void AudioService::SetModelsList(srmodel_list_t* models_list) {
 #endif
 
     if (wake_word_) {
+        wake_word_initialized_ = false;
         wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
             if (callbacks_.on_wake_word_detected) {
                 callbacks_.on_wake_word_detected(wake_word);

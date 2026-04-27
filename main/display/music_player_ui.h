@@ -35,6 +35,14 @@ public:
 
     // 设置总时长（秒），仅更新右侧总时间显示和内部 total_sec_
     void SetTotalDurationSeconds(int total_sec);
+    void SetStatusText(const std::string& text);
+    bool IsHintPopupVisible() const;
+    void HideHintPopup();
+    void ShowHintPopup(const char* text, int duration_ms = 2000);
+    void UpdateBluetoothPlaybackState(const std::string& music_name,
+                                      const std::string& lyric,
+                                      int cur_time_sec,
+                                      int total_time_sec);
 
 private:
     void CreateUI();
@@ -61,6 +69,8 @@ private:
     lv_obj_t* current_time_label_ = nullptr;  // 当前进度时间
     lv_obj_t* total_time_label_ = nullptr;    // 总时长
     lv_obj_t* gif_image_ = nullptr;           // 显示
+    lv_obj_t* hint_popup_ = nullptr;
+    lv_obj_t* hint_label_ = nullptr;
 
     // GIF 控制器
     std::unique_ptr<LvglGif> gif_controller_;
@@ -68,12 +78,20 @@ private:
     // 进度与时间
     std::string song_title_;
     std::string song_artist_;
+    std::string status_text_ = "网易AI音乐";
     std::string current_time_text_;
     std::string total_time_text_;
     float progress_ = 0.0f;
     int elapsed_sec_ = 0;
     int total_sec_ = 0;          // 目前未知，总时间为 0 时仅显示 "--:--"
+    bool auto_progress_enabled_ = false;
     lv_timer_t* progress_timer_ = nullptr;
+    lv_timer_t* hint_popup_timer_ = nullptr;
+    std::string bt_last_title_;
+    std::string bt_last_lyric_;
+    int bt_last_cur_sec_ = -9999;
+    int bt_last_total_sec_ = -9999;
+    bool bt_music_rgb_active_ = false;
 
     bool is_visible_ = false;
 };

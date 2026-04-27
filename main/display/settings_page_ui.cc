@@ -67,6 +67,7 @@ void SettingsPageUI::UpdateNetworkMenuItem() {
     auto& board = Board::GetInstance();
 #if CONFIG_NETWORK_MODE_WIFI_ONLY
     (void)this;
+    (void)board;
 #else
     auto* dual_network_board = dynamic_cast<DualNetworkBoard*>(&board);
     if (dual_network_board) {
@@ -95,6 +96,9 @@ void SettingsPageUI::Show() {
     }
     
     InitializeMenuItems();
+    selected_index_ = -1;
+    last_tap_menu_index_ = -1;
+    last_tap_menu_time_us_ = 0;
     
     if (menu_items_.empty()) {
         ESP_LOGW(TAG, "No menu items, cannot show settings page");
@@ -556,36 +560,129 @@ void SettingsPageUI::ConfirmSelectedItem() {
     if (selected_index_ < 0 || selected_index_ >= static_cast<int>(menu_items_.size())) {
         return;
     }
-    
-    if (menu_items_[selected_index_].callback) {
-        menu_items_[selected_index_].callback();
+
+    auto& item = menu_items_[selected_index_];
+    if (item.callback) {
+        item.callback();
     }
 }
 
 void SettingsPageUI::MenuItemClickCallback(lv_event_t* e) {
-    lv_obj_t* obj = static_cast<lv_obj_t*>(lv_event_get_target(e));
-    SettingsPageUI* ui = static_cast<SettingsPageUI*>(lv_event_get_user_data(e));
-    
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_PRESSED) {
+        return;
+    }
+    auto* ui = static_cast<SettingsPageUI*>(lv_event_get_user_data(e));
     if (ui == nullptr) {
         return;
     }
-    
-    for (size_t i = 0; i < ui->menu_item_objects_.size(); i++) {
-        if (ui->menu_item_objects_[i] == obj) {
-            if (i < ui->menu_items_.size() && ui->menu_items_[i].callback) {
-                ui->menu_items_[i].callback();
-            }
-            break;
+
+    lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    if (target == nullptr) {
+        return;
+    }
+
+    // If a popup is visible, list clicks should be ignored and the popup hidden.
+    // This is mainly for "voice interrupt" hint popups.
+    const bool hint_visible = ui->IsHintPopupVisible();
+    const bool iccid_visible = ui->IsIccidPopupVisible();
+    const bool processing_visible = (ui->reboot_popup_ != nullptr) && !lv_obj_has_flag(ui->reboot_popup_, LV_OBJ_FLAG_HIDDEN);
+    if (hint_visible || iccid_visible || processing_visible) {
+        if (hint_visible) {
+            ui->HideHintPopup();
         }
-        int child_count = lv_obj_get_child_cnt(ui->menu_item_objects_[i]);
-        for (int j = 0; j < child_count; j++) {
-            lv_obj_t* child = static_cast<lv_obj_t*>(lv_obj_get_child(ui->menu_item_objects_[i], j));
-            if (child == obj) {
-                if (i < ui->menu_items_.size() && ui->menu_items_[i].callback) {
-                    ui->menu_items_[i].callback();
+        if (iccid_visible) {
+            ui->HideIccidPopup();
+        }
+        if (processing_visible && ui->reboot_popup_ != nullptr) {
+            lv_obj_add_flag(ui->reboot_popup_, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
+    // Prefer coordinate-based hit testing to tolerate touch coordinate jitter.
+    // If no row matches by coordinate, fallback to target/ancestor matching.
+    int hit_index = -1;
+    lv_indev_t* indev = lv_indev_active();
+    if (indev != nullptr && !ui->menu_item_objects_.empty()) {
+        lv_point_t p;
+        lv_indev_get_point(indev, &p);
+        constexpr lv_coord_t kHitExpandPx = 14;
+        for (int i = 0; i < static_cast<int>(ui->menu_item_objects_.size()); ++i) {
+            lv_obj_t* row = ui->menu_item_objects_[i];
+            if (row == nullptr || !lv_obj_is_valid(row)) {
+                continue;
+            }
+            lv_area_t a;
+            lv_obj_get_coords(row, &a);
+            a.x1 -= kHitExpandPx;
+            a.x2 += kHitExpandPx;
+            a.y1 -= kHitExpandPx;
+            a.y2 += kHitExpandPx;
+            if (p.x >= a.x1 && p.x <= a.x2 && p.y >= a.y1 && p.y <= a.y2) {
+                hit_index = i;
+                break;
+            }
+        }
+    }
+
+    // Find index of clicked item
+    for (int i = 0; i < static_cast<int>(ui->menu_item_objects_.size()); ++i) {
+        if (hit_index >= 0 && i != hit_index) {
+            continue;
+        }
+        // Click might land on a child (label/image). Walk ancestors to find the menu item container.
+        lv_obj_t* cur = target;
+        while (cur != nullptr) {
+            if (cur == ui->menu_item_objects_[i]) {
+                const int64_t now_us = esp_timer_get_time();
+                const bool same_index = (ui->last_tap_menu_index_ == i);
+                const int64_t dt_us = now_us - ui->last_tap_menu_time_us_;
+
+                // First tap highlights, second tap confirms selected action.
+                if (ui->GetSelectedIndex() != i) {
+                    ui->SetSelectedIndex(i);
+                    ui->last_tap_menu_index_ = i;
+                    ui->last_tap_menu_time_us_ = now_us;
+                } else {
+                    // Debounce duplicated touch events from one physical tap.
+                    // Require a short gap before treating it as the second tap.
+                    constexpr int64_t kMinSecondTapGapUs = 220 * 1000;
+                    if (!same_index || dt_us < kMinSecondTapGapUs) {
+                        ui->last_tap_menu_index_ = i;
+                        ui->last_tap_menu_time_us_ = now_us;
+                        return;
+                    }
+                    ui->ConfirmSelectedItem();
+                    ui->last_tap_menu_index_ = -1;
+                    ui->last_tap_menu_time_us_ = 0;
                 }
                 return;
             }
+            cur = lv_obj_get_parent(cur);
+        }
+    }
+
+    // If target-chain matching failed but coordinate hit exists, still accept it.
+    if (hit_index >= 0 && hit_index < static_cast<int>(ui->menu_item_objects_.size())) {
+        const int64_t now_us = esp_timer_get_time();
+        const bool same_index = (ui->last_tap_menu_index_ == hit_index);
+        const int64_t dt_us = now_us - ui->last_tap_menu_time_us_;
+
+        if (ui->GetSelectedIndex() != hit_index) {
+            ui->SetSelectedIndex(hit_index);
+            ui->last_tap_menu_index_ = hit_index;
+            ui->last_tap_menu_time_us_ = now_us;
+        } else {
+            constexpr int64_t kMinSecondTapGapUs = 260 * 1000;
+            if (!same_index || dt_us < kMinSecondTapGapUs) {
+                ui->last_tap_menu_index_ = hit_index;
+                ui->last_tap_menu_time_us_ = now_us;
+                return;
+            }
+            ui->ConfirmSelectedItem();
+            ui->last_tap_menu_index_ = -1;
+            ui->last_tap_menu_time_us_ = 0;
         }
     }
 }
@@ -615,6 +712,80 @@ void SettingsPageUI::CreateUI() {
     lv_obj_clear_flag(container_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(container_, 0, 0);
     lv_obj_move_background(container_);
+    lv_obj_add_flag(container_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(
+        container_,
+        [](lv_event_t* e) {
+            if (lv_event_get_code(e) != LV_EVENT_GESTURE) {
+                return;
+            }
+            lv_indev_t* indev = lv_indev_active();
+            if (indev == nullptr) {
+                return;
+            }
+            // Settings page: disable swipe-to-exit.
+            (void)indev;
+            (void)e;
+        },
+        LV_EVENT_GESTURE,
+        this);
+
+    // If any popup is visible, clicking anywhere on the container hides it,
+    // so the list becomes clickable again.
+    lv_obj_add_event_cb(
+        container_,
+        [](lv_event_t* e) {
+            auto* ui = static_cast<SettingsPageUI*>(lv_event_get_user_data(e));
+            if (ui == nullptr) {
+                return;
+            }
+
+            const bool hint_visible = ui->IsHintPopupVisible();
+            const bool iccid_visible = ui->IsIccidPopupVisible();
+            const bool processing_visible = (ui->reboot_popup_ != nullptr) && !lv_obj_has_flag(ui->reboot_popup_, LV_OBJ_FLAG_HIDDEN);
+            if (!(hint_visible || iccid_visible || processing_visible)) {
+                return;
+            }
+
+            if (hint_visible) {
+                ui->HideHintPopup();
+            }
+            if (iccid_visible) {
+                ui->HideIccidPopup();
+            }
+            if (processing_visible && ui->reboot_popup_ != nullptr) {
+                lv_obj_add_flag(ui->reboot_popup_, LV_OBJ_FLAG_HIDDEN);
+            }
+        },
+        LV_EVENT_PRESSED,
+        this);
+    lv_obj_add_event_cb(
+        container_,
+        [](lv_event_t* e) {
+            auto* ui = static_cast<SettingsPageUI*>(lv_event_get_user_data(e));
+            if (ui == nullptr) {
+                return;
+            }
+
+            const bool hint_visible = ui->IsHintPopupVisible();
+            const bool iccid_visible = ui->IsIccidPopupVisible();
+            const bool processing_visible = (ui->reboot_popup_ != nullptr) && !lv_obj_has_flag(ui->reboot_popup_, LV_OBJ_FLAG_HIDDEN);
+            if (!(hint_visible || iccid_visible || processing_visible)) {
+                return;
+            }
+
+            if (hint_visible) {
+                ui->HideHintPopup();
+            }
+            if (iccid_visible) {
+                ui->HideIccidPopup();
+            }
+            if (processing_visible && ui->reboot_popup_ != nullptr) {
+                lv_obj_add_flag(ui->reboot_popup_, LV_OBJ_FLAG_HIDDEN);
+            }
+        },
+        LV_EVENT_CLICKED,
+        this);
     
     if (theme_->background_image() != nullptr) {
         lv_obj_set_style_bg_image_src(container_, theme_->background_image()->image_dsc(), 0);
@@ -671,7 +842,7 @@ void SettingsPageUI::CreateUI() {
     lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLLABLE);
     
     menu_container_ = lv_obj_create(content);
-    lv_obj_set_width(menu_container_, LV_PCT(90));
+    lv_obj_set_width(menu_container_, LV_PCT(96));
     lv_obj_set_height(menu_container_, LV_VER_RES - status_bar_height - 8);
     lv_obj_set_style_radius(menu_container_, 0, 0);
     lv_obj_set_style_pad_all(menu_container_, 0, 0);
@@ -679,11 +850,12 @@ void SettingsPageUI::CreateUI() {
     lv_obj_set_style_bg_opa(menu_container_, LV_OPA_TRANSP, 0);
     lv_obj_set_flex_flow(menu_container_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(menu_container_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_row(menu_container_, 1, 0);
-    lv_obj_set_style_pad_top(menu_container_, 4, 0); 
-    lv_obj_set_style_pad_bottom(menu_container_, 4, 0);  
+    // Increase row spacing a bit to make each tap target clearer.
+    lv_obj_set_style_pad_row(menu_container_, 4, 0);
+    lv_obj_set_style_pad_top(menu_container_, 0, 0);
+    lv_obj_set_style_pad_bottom(menu_container_, 0, 0);
     lv_obj_center(menu_container_);
-    lv_obj_add_flag(menu_container_, LV_OBJ_FLAG_SCROLLABLE);  
+    lv_obj_clear_flag(menu_container_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scrollbar_mode(menu_container_, LV_SCROLLBAR_MODE_OFF);
 
     reboot_popup_ = lv_obj_create(container_);
@@ -700,6 +872,9 @@ void SettingsPageUI::CreateUI() {
     lv_label_set_text(reboot_label_, "正在为您设置");
     lv_obj_center(reboot_label_);
     lv_obj_add_flag(reboot_popup_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(reboot_popup_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(reboot_popup_, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(reboot_popup_, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
 
     iccid_popup_ = lv_obj_create(container_);
@@ -760,6 +935,9 @@ void SettingsPageUI::CreateUI() {
 
     lv_obj_add_flag(iccid_hint_row_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(iccid_popup_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(iccid_popup_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(iccid_popup_, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(iccid_popup_, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
     // 提示弹窗
     hint_popup_ = lv_obj_create(container_);
@@ -802,25 +980,29 @@ void SettingsPageUI::CreateUI() {
     lv_label_set_text(hint_hint_label_, "返回设置");
 
     lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_GESTURE_BUBBLE);
     
     menu_item_objects_.clear();
     for (size_t i = 0; i < menu_items_.size(); i++) {
         lv_obj_t* item = lv_obj_create(menu_container_);
         lv_obj_set_width(item, LV_PCT(100));
-        lv_obj_set_height(item, 40); 
+        lv_obj_set_height(item, 52);
         lv_obj_set_style_radius(item, 10, 0); 
         lv_obj_set_style_pad_all(item, 0, 0);
         lv_obj_set_style_border_width(item, 0, 0);
         lv_obj_set_style_bg_opa(item, LV_OPA_TRANSP, 0);
         lv_obj_set_flex_flow(item, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(item, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_left(item, 12, 0); 
-        lv_obj_set_style_pad_right(item, 12, 0); 
-        lv_obj_set_style_pad_column(item, 10, 0); 
+        lv_obj_set_style_pad_left(item, 16, 0);
+        lv_obj_set_style_pad_right(item, 16, 0);
+        lv_obj_set_style_pad_column(item, 12, 0);
         lv_obj_clear_flag(item, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(item, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(item, LV_OBJ_FLAG_PRESS_LOCK);
         
-        lv_obj_add_event_cb(item, MenuItemClickCallback, LV_EVENT_CLICKED, this);
+        lv_obj_add_event_cb(item, MenuItemClickCallback, LV_EVENT_PRESSED, this);
         
         lv_obj_t* icon_obj = nullptr;
         if (menu_items_[i].icon_image != nullptr) {
@@ -840,6 +1022,10 @@ void SettingsPageUI::CreateUI() {
         lv_obj_set_style_text_color(text_label, theme_->text_color(), 0);
         lv_label_set_text(text_label, menu_items_[i].text);
         lv_obj_set_flex_grow(text_label, 1);
+        lv_obj_add_flag(text_label, LV_OBJ_FLAG_EVENT_BUBBLE);
+        if (icon_obj != nullptr) {
+            lv_obj_add_flag(icon_obj, LV_OBJ_FLAG_EVENT_BUBBLE);
+        }
         
         menu_item_objects_.push_back(item);
     }

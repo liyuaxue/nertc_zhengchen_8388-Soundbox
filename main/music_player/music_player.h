@@ -183,6 +183,8 @@ public:
     void InfoCallback(int sample_rate, int channels, int bits);
     void PlayStateCallback(music_player_state_t state);
     void InterruptPlay();
+    // Called by AudioService/MusicPlayer output path to drive audio-reactive RGB modes.
+    void OnAudioLevel(uint8_t level_0_255);
 private:
     MusicPlayer();
     ~MusicPlayer() {}

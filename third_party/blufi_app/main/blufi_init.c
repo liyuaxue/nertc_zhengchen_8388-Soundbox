@@ -109,6 +109,14 @@ esp_err_t esp_blufi_host_and_cb_init(esp_blufi_callbacks_t *example_callbacks)
 
 }
 
+esp_err_t esp_blufi_set_device_name(const char *name)
+{
+    if (name == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return esp_ble_gap_set_device_name(name);
+}
+
 #endif /* CONFIG_BT_BLUEDROID_ENABLED */
 
 #if CONFIG_BT_CONTROLLER_ENABLED || !CONFIG_BT_NIMBLE_ENABLED
@@ -278,6 +286,23 @@ esp_err_t esp_blufi_host_and_cb_init(esp_blufi_callbacks_t *example_callbacks)
     }
 
     return ret;
+}
+
+esp_err_t esp_blufi_set_device_name(const char *name)
+{
+    int rc;
+
+    if (name == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    rc = ble_svc_gap_device_name_set(name);
+    if (rc != 0) {
+        BLUFI_ERROR("%s failed: %d\n", __func__, rc);
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
 }
 
 

@@ -21,6 +21,12 @@ class SettingsPageUI;
 class MusicPlayerUI;
 
 class LcdDisplay : public LvglDisplay {
+public:
+    enum class ChatUIMode {
+        Default = 0,
+        Wechat = 1,
+    };
+
 protected:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
@@ -51,14 +57,19 @@ protected:
     SettingsPageUI* settings_page_ui_ = nullptr;
     MusicPlayerUI* music_player_ui_ = nullptr;
     
-    // 文字模式相关
-    bool text_mode_ = true;  
-    bool saved_text_mode_ = true;  
     std::mt19937 random_generator_; 
     bool hide_subtitle_ = false;
     static bool camera_preview_hide_bottom_bar_;
     static bool camera_preview_hint_enabled_;
     int64_t activating_enter_time_us_ = 0;
+
+    // Chat UI mode (runtime switch via MCP)
+    ChatUIMode chat_ui_mode_ = ChatUIMode::Default;
+    lv_obj_t* wechat_chat_content_ = nullptr;  // Scrollable bubble list
+
+    void SetChatMessageWechatLocked(const char* role, const char* content);
+    void ClearWechatChatMessagesLocked();
+    void UpdateWechatChatBubbleStylesLocked();
     
     void InitializeLcdThemes();
     void SetupUI();
@@ -67,7 +78,6 @@ protected:
     void OnDeviceStateChanged(DeviceState previous_state, DeviceState current_state);
     void UpdateEmotionByState(DeviceState state);
     void OnActivatingMinDurationElapsed();
-    void SetTextModeInternal(bool text_mode, bool save_to_settings); 
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
 
@@ -93,15 +103,13 @@ public:
     // Get music player UI
     MusicPlayerUI* GetMusicPlayerUI() { return music_player_ui_; }
     
-    // Set text mode (true for text mode, false for emotion mode)
-    void SetTextMode(bool text_mode);
-    
-    // Get current text mode
-    bool GetTextMode() const { return text_mode_; }
-
     void SetHideSubtitle(bool hide);
     static void SetCameraPreviewHideBottomBar(bool hide);
     static void SetCameraPreviewHintEnabled(bool enabled);
+
+    // Switch between the default single-line chat UI and WeChat bubble UI.
+    void SetChatUIMode(ChatUIMode mode);
+    ChatUIMode GetChatUIMode() const { return chat_ui_mode_; }
 };
 
 // SPI LCD显示器

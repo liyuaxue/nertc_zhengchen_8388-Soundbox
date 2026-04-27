@@ -164,6 +164,42 @@ void CircularStrip::Scroll(StripColor low, StripColor high, int length, int inte
     });
 }
 
+void CircularStrip::MarqueeCycle(const std::vector<StripColor>& palette, int length, int interval_ms, int steps_per_color) {
+    if (palette.empty() || length <= 0 || steps_per_color <= 0) {
+        return;
+    }
+    StripColor low = { 0, 0, 0 };
+    for (int i = 0; i < max_leds_; i++) {
+        colors_[i] = low;
+    }
+    StartStripTask(interval_ms, [this, low, palette, length, steps_per_color]() {
+        static int offset = 0;
+        static int step = 0;
+        static size_t palette_idx = 0;
+
+        if ((step % steps_per_color) == 0) {
+            palette_idx = (palette_idx + 1) % palette.size();
+        }
+        step++;
+
+        StripColor high = palette[palette_idx];
+
+        for (int i = 0; i < max_leds_; i++) {
+            colors_[i] = low;
+        }
+        for (int j = 0; j < length; j++) {
+            int i = (offset + j) % max_leds_;
+            colors_[i] = high;
+        }
+        for (int i = 0; i < max_leds_; i++) {
+            led_strip_set_pixel(led_strip_, i, colors_[i].red, colors_[i].green, colors_[i].blue);
+        }
+        led_strip_refresh(led_strip_);
+
+        offset = (offset + 1) % max_leds_;
+    });
+}
+
 void CircularStrip::StartStripTask(int interval_ms, std::function<void()> cb) {
     if (led_strip_ == nullptr) {
         return;
@@ -183,51 +219,6 @@ void CircularStrip::SetBrightness(uint8_t default_brightness, uint8_t low_bright
 }
 
 void CircularStrip::OnStateChanged() {
-    auto& app = Application::GetInstance();
-    auto device_state = app.GetDeviceState();
-    switch (device_state) {
-        case kDeviceStateStarting: {
-            StripColor low = { 0, 0, 0 };
-            StripColor high = { low_brightness_, low_brightness_, default_brightness_ };
-            Scroll(low, high, 3, 100);
-            break;
-        }
-        case kDeviceStateWifiConfiguring: {
-            StripColor color = { low_brightness_, low_brightness_, default_brightness_ };
-            Blink(color, 500);
-            break;
-        }
-        case kDeviceStateIdle:
-            FadeOut(50);
-            break;
-        case kDeviceStateConnecting: {
-            StripColor color = { low_brightness_, low_brightness_, default_brightness_ };
-            SetAllColor(color);
-            break;
-        }
-        case kDeviceStateListening:
-        case kDeviceStateAudioTesting: {
-            StripColor color = { default_brightness_, low_brightness_, low_brightness_ };
-            SetAllColor(color);
-            break;
-        }
-        case kDeviceStateSpeaking: {
-            StripColor color = { low_brightness_, default_brightness_, low_brightness_ };
-            SetAllColor(color);
-            break;
-        }
-        case kDeviceStateUpgrading: {
-            StripColor color = { low_brightness_, default_brightness_, low_brightness_ };
-            Blink(color, 100);
-            break;
-        }
-        case kDeviceStateActivating: {
-            StripColor color = { low_brightness_, default_brightness_, low_brightness_ };
-            Blink(color, 500);
-            break;
-        }
-        default:
-            ESP_LOGW(TAG, "Unknown led strip event: %d", device_state);
-            return;
-    }
+    (void)default_brightness_;
+    (void)low_brightness_;
 }

@@ -119,8 +119,10 @@ private:
     lv_obj_t* hint_hint_label_ = nullptr;
     std::vector<lv_obj_t*> menu_item_objects_;
     
-    int selected_index_ = 0;
+    int selected_index_ = -1;
     bool is_visible_ = false;
+    int last_tap_menu_index_ = -1;
+    int64_t last_tap_menu_time_us_ = 0;
     
     void UpdateStatusBar();
     

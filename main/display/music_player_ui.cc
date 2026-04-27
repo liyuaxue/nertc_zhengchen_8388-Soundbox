@@ -3,8 +3,10 @@
 #include "display.h"
 #include "display/lcd_display.h"
 #include "board.h"
+#include "led/rgb_lighting_led.h"
 
 #include <esp_log.h>
+#include <esp_random.h>
 #include <font_awesome.h>
 #include <lvgl.h>
 
@@ -13,6 +15,46 @@ extern "C" {
 }
 
 static const char* TAG = "MusicPlayerUI";
+
+static bool ParseMmSs(const std::string& value, int& out_sec) {
+    if (value.size() != 5 || value[2] != ':') {
+        return false;
+    }
+    if (value[0] < '0' || value[0] > '9' ||
+        value[1] < '0' || value[1] > '9' ||
+        value[3] < '0' || value[3] > '9' ||
+        value[4] < '0' || value[4] > '9') {
+        return false;
+    }
+    const int mm = (value[0] - '0') * 10 + (value[1] - '0');
+    const int ss = (value[3] - '0') * 10 + (value[4] - '0');
+    if (ss < 0 || ss > 59) {
+        return false;
+    }
+    out_sec = mm * 60 + ss;
+    return true;
+}
+
+static rgb_lighting_mode_t PickBtMusicMode() {
+    static const rgb_lighting_mode_t kBtMusicModes[] = {
+        RGB_LIGHTING_MODE_COMET_COLUMNS,
+        RGB_LIGHTING_MODE_PUSH_STRIPES_UP,
+        RGB_LIGHTING_MODE_RAINBOW_FLOW,
+        RGB_LIGHTING_MODE_THEATER_CHASE,
+        RGB_LIGHTING_MODE_BREATHE,
+        RGB_LIGHTING_MODE_SPARKLE,
+        RGB_LIGHTING_MODE_BOUNCE,
+        RGB_LIGHTING_MODE_FIRE,
+        RGB_LIGHTING_MODE_COMET_RAINBOW,
+        RGB_LIGHTING_MODE_VU_METER,
+        RGB_LIGHTING_MODE_LARSON,
+        RGB_LIGHTING_MODE_CONFETTI,
+        RGB_LIGHTING_MODE_BEAT_PULSE,
+    };
+    const size_t mode_count = sizeof(kBtMusicModes) / sizeof(kBtMusicModes[0]);
+    const size_t mode_idx = static_cast<size_t>(esp_random()) % mode_count;
+    return kBtMusicModes[mode_idx];
+}
 
 MusicPlayerUI::MusicPlayerUI(LvglDisplay* display)
     : display_(display) {
@@ -41,10 +83,11 @@ void MusicPlayerUI::Show() {
     CreateUI();
     is_visible_ = true;
 
-    // 重置时间与进度
+    // 重置时间与进度（默认未播放态）
     elapsed_sec_ = 0;
-    current_time_text_.assign("00:00");
+    current_time_text_.assign("--:--");
     total_time_text_.assign("--:--");
+    auto_progress_enabled_ = false;
 
     // 启动进度定时器（每秒刷新一次）
     if (progress_timer_ == nullptr) {
@@ -78,6 +121,10 @@ void MusicPlayerUI::Hide() {
     if (progress_timer_ != nullptr) {
         lv_timer_del(progress_timer_);
         progress_timer_ = nullptr;
+    }
+    if (hint_popup_timer_ != nullptr) {
+        lv_timer_del(hint_popup_timer_);
+        hint_popup_timer_ = nullptr;
     }
 
     if (gif_controller_) {
@@ -169,7 +216,7 @@ void MusicPlayerUI::SetSongInfo(const std::string& title, const std::string& art
     song_artist_ = artist;
 
     DisplayLockGuard lock(display_);
-    ESP_LOGI(TAG, "SetSongInfo title='%s' artist='%s'", song_title_.c_str(), song_artist_.c_str());
+    // ESP_LOGI(TAG, "SetSongInfo title='%s' artist='%s'", song_title_.c_str(), song_artist_.c_str());
 
     if (title_label_ != nullptr) {
         lv_label_set_text(title_label_, song_title_.c_str());
@@ -204,19 +251,30 @@ void MusicPlayerUI::SetTimes(const std::string& current_time, const std::string&
    
     if (!current_time.empty()) {
         current_time_text_ = current_time;
+        int parsed_sec = 0;
+        if (ParseMmSs(current_time_text_, parsed_sec)) {
+            elapsed_sec_ = parsed_sec;
+            auto_progress_enabled_ = true;
+        } else {
+            auto_progress_enabled_ = false;
+        }
     } else {
-        
-        elapsed_sec_++;
-        int m = elapsed_sec_ / 60;
-        int s = elapsed_sec_ % 60;
-        
-        char buf[9];
-        snprintf(buf, sizeof(buf), "%02d:%02d", m % 100, s);
-        current_time_text_.assign(buf);
+        if (auto_progress_enabled_) {
+            elapsed_sec_++;
+            int m = elapsed_sec_ / 60;
+            int s = elapsed_sec_ % 60;
+
+            char buf[9];
+            snprintf(buf, sizeof(buf), "%02d:%02d", m % 100, s);
+            current_time_text_.assign(buf);
+        }
     }
 
     if (!total_time.empty()) {
         total_time_text_ = total_time;
+        if (total_time_text_ == "--:--") {
+            auto_progress_enabled_ = false;
+        }
     } else if (total_sec_ <= 0) {
         total_time_text_ = "--:--";
     }
@@ -270,6 +328,121 @@ void MusicPlayerUI::SetTotalDurationSeconds(int total_sec) {
     DisplayLockGuard lock(display_);
     if (total_time_label_ != nullptr) {
         lv_label_set_text(total_time_label_, total_time_text_.c_str());
+    }
+}
+
+void MusicPlayerUI::SetStatusText(const std::string& text) {
+    status_text_ = text.empty() ? "网易AI音乐" : text;
+    if (!is_visible_) {
+        return;
+    }
+    DisplayLockGuard lock(display_);
+    if (status_label_ != nullptr) {
+        lv_label_set_text(status_label_, status_text_.c_str());
+    }
+}
+
+bool MusicPlayerUI::IsHintPopupVisible() const {
+    if (!is_visible_ || hint_popup_ == nullptr) {
+        return false;
+    }
+    return !lv_obj_has_flag(hint_popup_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void MusicPlayerUI::HideHintPopup() {
+    if (!is_visible_ || hint_popup_ == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(display_);
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void MusicPlayerUI::ShowHintPopup(const char* text, int duration_ms) {
+    if (!is_visible_ || hint_popup_ == nullptr || hint_label_ == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(display_);
+    lv_label_set_text(hint_label_, (text == nullptr) ? "" : text);
+    lv_obj_clear_flag(hint_popup_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(hint_popup_);
+    if (duration_ms <= 0) {
+        if (hint_popup_timer_ != nullptr) {
+            lv_timer_pause(hint_popup_timer_);
+        }
+        return;
+    }
+    if (duration_ms < 200) {
+        duration_ms = 200;
+    }
+    if (hint_popup_timer_ == nullptr) {
+        hint_popup_timer_ = lv_timer_create(
+            [](lv_timer_t* timer) {
+                auto* ui = static_cast<MusicPlayerUI*>(lv_timer_get_user_data(timer));
+                if (ui == nullptr || ui->hint_popup_ == nullptr) {
+                    return;
+                }
+                lv_obj_add_flag(ui->hint_popup_, LV_OBJ_FLAG_HIDDEN);
+            },
+            duration_ms,
+            this);
+        // Keep timer object alive; we manage deletion in Hide().
+        lv_timer_set_auto_delete(hint_popup_timer_, false);
+    } else {
+        lv_timer_set_period(hint_popup_timer_, duration_ms);
+        lv_timer_set_user_data(hint_popup_timer_, this);
+    }
+    lv_timer_set_repeat_count(hint_popup_timer_, 1);
+    lv_timer_resume(hint_popup_timer_);
+    lv_timer_reset(hint_popup_timer_);
+}
+
+void MusicPlayerUI::UpdateBluetoothPlaybackState(const std::string& music_name,
+                                                 const std::string& lyric,
+                                                 int cur_time_sec,
+                                                 int total_time_sec) {
+    const std::string display_title = music_name.empty()
+        ? (bt_last_title_.empty() ? "Bluetooth Music" : bt_last_title_)
+        : music_name;
+    const std::string display_lyric = lyric.empty() ? bt_last_lyric_ : lyric;
+    const bool has_valid_track = !music_name.empty();
+    const bool has_valid_progress = has_valid_track && cur_time_sec >= 0;
+    const int safe_cur_sec = has_valid_progress ? cur_time_sec : 0;
+
+    auto* rgb_led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed());
+    if (has_valid_progress) {
+        if (rgb_led != nullptr && !bt_music_rgb_active_) {
+            rgb_led->SetMode(PickBtMusicMode());
+            rgb_led->SetPower(true);
+            bt_music_rgb_active_ = true;
+        }
+    } else {
+        if (rgb_led != nullptr && bt_music_rgb_active_) {
+            rgb_led->SetPower(false);
+        }
+        bt_music_rgb_active_ = false;
+    }
+
+    if (display_title != bt_last_title_ || display_lyric != bt_last_lyric_) {
+        SetSongInfo(display_title, display_lyric);
+        bt_last_title_ = display_title;
+        bt_last_lyric_ = display_lyric;
+    }
+    if (total_time_sec > 0 && total_time_sec != bt_last_total_sec_) {
+        SetTotalDurationSeconds(total_time_sec);
+        bt_last_total_sec_ = total_time_sec;
+    }
+    if (!has_valid_progress) {
+        if (bt_last_cur_sec_ != -1) {
+            SetTimes("--:--", "");
+            bt_last_cur_sec_ = -1;
+        }
+        return;
+    }
+    if (safe_cur_sec != bt_last_cur_sec_) {
+        char cur[8] = {0};
+        snprintf(cur, sizeof(cur), "%02d:%02d", (safe_cur_sec / 60) % 100, safe_cur_sec % 60);
+        SetTimes(cur, "");
+        bt_last_cur_sec_ = safe_cur_sec;
     }
 }
 
@@ -335,7 +508,7 @@ void MusicPlayerUI::CreateUI() {
     lv_obj_set_style_text_align(status_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(status_label_, theme_->text_color(), 0);
     lv_obj_set_style_text_font(status_label_, text_font, 0);
-    lv_label_set_text(status_label_, "网易AI音乐");
+    lv_label_set_text(status_label_, status_text_.c_str());
 
     // 右：电池图标
     battery_label_ = lv_label_create(status_bar_);
@@ -418,12 +591,12 @@ void MusicPlayerUI::CreateUI() {
     current_time_label_ = lv_label_create(time_container_);
     lv_obj_set_style_text_font(current_time_label_, text_font, 0);
     lv_obj_set_style_text_color(current_time_label_, theme_->text_color(), 0);
-    lv_label_set_text(current_time_label_, "00:00");
+    lv_label_set_text(current_time_label_, current_time_text_.empty() ? "--:--" : current_time_text_.c_str());
 
     total_time_label_ = lv_label_create(time_container_);
     lv_obj_set_style_text_font(total_time_label_, text_font, 0);
     lv_obj_set_style_text_color(total_time_label_, theme_->text_color(), 0);
-    lv_label_set_text(total_time_label_, "00:00");
+    lv_label_set_text(total_time_label_, total_time_text_.empty() ? "--:--" : total_time_text_.c_str());
 
     // 4. idle0 GIF 居中显示（在底部区域）
     gif_image_ = lv_image_create(content);
@@ -446,6 +619,31 @@ void MusicPlayerUI::CreateUI() {
         // 退化为静态显示
         lv_image_set_src(gif_image_, &idle0);
     }
+
+    // 5. 中间提示弹窗（用于蓝牙连接引导）
+    hint_popup_ = lv_obj_create(container_);
+    lv_obj_set_width(hint_popup_, LV_PCT(84));
+    lv_obj_set_height(hint_popup_, LV_SIZE_CONTENT);
+    lv_obj_align(hint_popup_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(hint_popup_, 20, 0);
+    lv_obj_set_style_bg_opa(hint_popup_, LV_OPA_80, 0);
+    lv_obj_set_style_bg_color(hint_popup_, lv_color_hex(0x2B2B2B), 0);
+    lv_obj_set_style_border_width(hint_popup_, 0, 0);
+    lv_obj_set_style_pad_all(hint_popup_, 14, 0);
+    lv_obj_clear_flag(hint_popup_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(hint_popup_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(hint_popup_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    hint_label_ = lv_label_create(hint_popup_);
+    lv_obj_set_width(hint_label_, LV_PCT(100));
+    lv_obj_set_style_text_align(hint_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(hint_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(hint_label_, text_font, 0);
+    lv_label_set_long_mode(hint_label_, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(hint_label_, "");
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(hint_popup_, LV_OBJ_FLAG_GESTURE_BUBBLE);
 }
 
 void MusicPlayerUI::DestroyUI() {
@@ -469,6 +667,8 @@ void MusicPlayerUI::DestroyUI() {
     current_time_label_ = nullptr;
     total_time_label_ = nullptr;
     gif_image_ = nullptr;
+    hint_popup_ = nullptr;
+    hint_label_ = nullptr;
 }
 
 void MusicPlayerUI::UpdateStatusBar() {

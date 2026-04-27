@@ -9,3 +9,7 @@ python config.py -p COM16 --flash --blufi
 ""
 idf.py app-flash monitor
 ""
+
+idf.py merge-bin 
+
+ idf.py menuconfig   

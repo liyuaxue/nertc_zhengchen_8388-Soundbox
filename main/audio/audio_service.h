@@ -56,6 +56,8 @@ struct AudioServiceCallbacks {
     std::function<void(const std::string&)> on_wake_word_detected;
     std::function<void(bool)> on_vad_change;
     std::function<void(void)> on_audio_testing_queue_full;
+    // Audio output level for audio-reactive effects (0..255).
+    std::function<void(uint8_t)> on_playback_level;
 };
 
 
@@ -68,6 +70,7 @@ enum AudioTaskType {
 struct AudioTask {
     AudioTaskType type;
     std::vector<int16_t> pcm;
+    int channels = 1;
     uint32_t timestamp;
 };
 
@@ -178,12 +181,13 @@ private:
     void WakeOpusCodecTask();
 #endif
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
-    void SetDecodeSampleRate(int sample_rate, int frame_duration);
+    void SetDecodeSampleRate(int sample_rate, int channels, int frame_duration);
     void CheckAndUpdateAudioPowerState();
 
     int opus_frame_duration_ = 60;
     int max_decode_packets_size_ = 40;
     int max_send_packets_size_ = 40;
+    int decoder_channels_ = 1;
 
 };
 

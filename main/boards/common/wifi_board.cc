@@ -42,13 +42,18 @@ void WifiBoard::StartNetwork() {
         return;
     }
 
-    // If no WiFi SSID is configured, enter WiFi configuration mode
+    // If no WiFi SSID is configured, use factory default if defined, else enter WiFi configuration mode
     auto& ssid_manager = SsidManager::GetInstance();
     auto ssid_list = ssid_manager.GetSsidList();
     if (ssid_list.empty()) {
+#ifdef DEFAULT_WIFI_SSID
+        ssid_manager.AddSsid(DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASSWORD);
+        ESP_LOGI(TAG, "Using factory default WiFi: %s", DEFAULT_WIFI_SSID);
+#else
         wifi_config_mode_ = true;
         EnterWifiConfigMode();
         return;
+#endif
     }
 
     auto& wifi_station = WifiStation::GetInstance();

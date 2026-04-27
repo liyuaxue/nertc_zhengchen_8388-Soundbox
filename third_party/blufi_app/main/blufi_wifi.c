@@ -325,7 +325,7 @@ static void example_event_callback(esp_blufi_cb_event_t event, esp_blufi_cb_para
     case ESP_BLUFI_EVENT_INIT_FINISH:
         BLUFI_INFO("BLUFI init finish\n");
 
-        esp_blufi_adv_start(g_blufi_ctx->device_name);
+        esp_blufi_adv_start();
         break;
     case ESP_BLUFI_EVENT_DEINIT_FINISH:
         BLUFI_INFO("BLUFI deinit finish\n");
@@ -341,7 +341,7 @@ static void example_event_callback(esp_blufi_cb_event_t event, esp_blufi_cb_para
         BLUFI_INFO("BLUFI ble disconnect\n");
         g_blufi_ctx->ble_connected = false;
         blufi_security_deinit();
-        esp_blufi_adv_start(g_blufi_ctx->device_name);
+        esp_blufi_adv_start();
         break;
     case ESP_BLUFI_EVENT_SET_WIFI_OPMODE:
         BLUFI_INFO("BLUFI Set WIFI opmode %d\n", param->wifi_mode.op_mode);
@@ -538,7 +538,7 @@ wifi_credential_t initialise_wifi_and_blufi(const char* prefix, const char* devi
         return wifi_cred;
     }
 
-    char device_name[32] = "BLUFI_DEVICE_";  
+    char device_name[32] = "BLUFI_DEVICE_";
     if (prefix != NULL) {
         strncpy(g_blufi_ctx->prefix, prefix, sizeof(g_blufi_ctx->prefix) - 1);  
         g_blufi_ctx->prefix[sizeof(g_blufi_ctx->prefix) - 1] = '\0';  
@@ -547,6 +547,8 @@ wifi_credential_t initialise_wifi_and_blufi(const char* prefix, const char* devi
         g_blufi_ctx->device_name[sizeof(g_blufi_ctx->device_name) - 1] = '\0';  
     } else {
         g_blufi_ctx->prefix[0] = '\0'; 
+        strncpy(g_blufi_ctx->device_name, "BLUFI_DEVICE", sizeof(g_blufi_ctx->device_name) - 1);
+        g_blufi_ctx->device_name[sizeof(g_blufi_ctx->device_name) - 1] = '\0';
     }
 
     /* 2. 把外部传来的内容接在后面（最多别超缓冲区） */
@@ -582,7 +584,13 @@ wifi_credential_t initialise_wifi_and_blufi(const char* prefix, const char* devi
     }
 
     BLUFI_INFO("BLUFI VERSION %04x device_name:%s\n", esp_blufi_get_version(), g_blufi_ctx->device_name);
-    esp_ble_gap_set_device_name(g_blufi_ctx->device_name);
+    ret = esp_blufi_set_device_name(g_blufi_ctx->device_name);
+    if (ret != ESP_OK) {
+        BLUFI_ERROR("%s set device name failed: %s\n", __func__, esp_err_to_name(ret));
+        return wifi_cred;
+    }
+    esp_blufi_adv_stop();
+    esp_blufi_adv_start();
 
     // Wait forever until reset after configuration
     int free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
@@ -644,7 +652,7 @@ bool blufi_initialise_bt(const char* prefix, const char* device_info, size_t dev
         return false;
     }
 
-    char device_name[32] = "BLUFI_DEVICE_";  
+    char device_name[32] = "BLUFI_DEVICE_";
     if (prefix != NULL) {
         strncpy(g_blufi_ctx->prefix, prefix, sizeof(g_blufi_ctx->prefix) - 1);  
         g_blufi_ctx->prefix[sizeof(g_blufi_ctx->prefix) - 1] = '\0';  
@@ -653,6 +661,8 @@ bool blufi_initialise_bt(const char* prefix, const char* device_info, size_t dev
         g_blufi_ctx->device_name[sizeof(g_blufi_ctx->device_name) - 1] = '\0';  
     } else {
         g_blufi_ctx->prefix[0] = '\0'; 
+        strncpy(g_blufi_ctx->device_name, "BLUFI_DEVICE", sizeof(g_blufi_ctx->device_name) - 1);
+        g_blufi_ctx->device_name[sizeof(g_blufi_ctx->device_name) - 1] = '\0';
     }
 
     /* 2. 把外部传来的内容接在后面（最多别超缓冲区） */
@@ -686,7 +696,13 @@ bool blufi_initialise_bt(const char* prefix, const char* device_info, size_t dev
     }
 
     BLUFI_INFO("BLUFI VERSION %04x device_name:%s\n", esp_blufi_get_version(), g_blufi_ctx->device_name);
-    esp_ble_gap_set_device_name(g_blufi_ctx->device_name);
+    ret = esp_blufi_set_device_name(g_blufi_ctx->device_name);
+    if (ret != ESP_OK) {
+        BLUFI_ERROR("%s set device name failed: %s\n", __func__, esp_err_to_name(ret));
+        return false;
+    }
+    esp_blufi_adv_stop();
+    esp_blufi_adv_start();
 
     // Wait forever until reset after configuration
     int free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);

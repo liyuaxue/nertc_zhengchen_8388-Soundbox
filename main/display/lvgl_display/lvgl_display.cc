@@ -170,6 +170,14 @@ void LvglDisplay::ShowNotification(const char* notification, int duration_ms) {
     if (notification_label_ == nullptr) {
         return;
     }
+    // Keep notification visible even when fullscreen overlays (e.g. MusicPlayerUI)
+    // are shown by bringing the notification layer to foreground.
+    lv_obj_t* parent = lv_obj_get_parent(notification_label_);
+    if (parent != nullptr) {
+        lv_obj_move_foreground(parent);
+    } else {
+        lv_obj_move_foreground(notification_label_);
+    }
     lv_label_set_text(notification_label_, notification);
     lv_obj_remove_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
@@ -184,7 +192,7 @@ void LvglDisplay::UpdateVolume(int volume) {
         return;
     }
 
-    lv_bar_set_value(volume_bar_, volume, LV_ANIM_ON);
+    lv_slider_set_value(volume_bar_, volume, LV_ANIM_ON);
     lv_obj_remove_flag(volume_bar_container_, LV_OBJ_FLAG_HIDDEN);
     
     lv_obj_move_foreground(volume_bar_container_);

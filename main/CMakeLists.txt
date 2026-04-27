@@ -1,10 +1,11 @@
 # Define source files
 set(SOURCES "audio/audio_codec.cc"
             "audio/audio_service.cc"
-            "audio/codecs/box_audio_codec.cc"
+            "audio/codecs/es8388_audio_codec.cc"
             "audio/processors/audio_debugger.cc"
             "led/single_led.cc"
             "led/circular_strip.cc"
+            "led/rgb_lighting_led.cc"
             "led/gpio_led.cc"
             "display/display.cc"
             "display/lcd_display.cc"
@@ -18,8 +19,11 @@ set(SOURCES "audio/audio_codec.cc"
             "display/lvgl_display/lvgl_theme.cc"
             "display/lvgl_display/lvgl_font.cc"
             "display/lvgl_display/lvgl_image.cc"
+            "display/esp_lcd_panel_st7789_fix.c"
             "display/lvgl_display/gif/lvgl_gif.cc"
             "display/lvgl_display/gif/gifdec.c"
+            "display/lvgl_display/jpg/image_to_jpeg.cpp"
+            "display/lvgl_display/jpg/jpeg_to_image.c"
             "protocols/protocol.cc"
             "protocols/mqtt_protocol.cc"
             "protocols/websocket_protocol.cc"
@@ -33,10 +37,12 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "display" "display/lvgl_display" "audio" "protocols")
+set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols")
 
 # Add board common files
 file(GLOB BOARD_COMMON_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/boards/common/*.cc)
+# esp_video.cc 仅在选择 USB UVC 时参与编译，用 FILTER 排除避免路径格式问题
+list(FILTER BOARD_COMMON_SOURCES EXCLUDE REGEX ".*[\\\\/]esp_video\\.cc$")
 list(APPEND SOURCES ${BOARD_COMMON_SOURCES})
 list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/common)
 
@@ -90,6 +96,9 @@ if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4)
     list(APPEND SOURCES "audio/wake_words/afe_wake_word.cc")
     list(APPEND SOURCES "audio/wake_words/custom_wake_word.cc")
     list(APPEND SOURCES "audio/wake_words/nertc_afe_wake_word.cc")
+    if(CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE)
+        list(APPEND SOURCES "boards/common/esp_video.cc")
+    endif()
 else()
     list(APPEND SOURCES "audio/wake_words/esp_wake_word.cc")
 endif()
@@ -234,6 +243,10 @@ target_compile_definitions(${COMPONENT_LIB}
                     PRIVATE BOARD_TYPE=\"${BOARD_TYPE}\" BOARD_NAME=\"${BOARD_NAME}\"
                     PRIVATE BUILTIN_TEXT_FONT=${BUILTIN_TEXT_FONT} BUILTIN_ICON_FONT=${BUILTIN_ICON_FONT}
                     )
+if(DEFAULT_WIFI_SSID)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE
+        DEFAULT_WIFI_SSID=\"${DEFAULT_WIFI_SSID}\" DEFAULT_WIFI_PASSWORD=\"${DEFAULT_WIFI_PASSWORD}\")
+endif()
 
 # Add generation rules
 add_custom_command(

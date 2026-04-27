@@ -8,6 +8,7 @@
  #include <esp_app_desc.h>
  #include <algorithm>
  #include <cstring>
+#include <cctype>
  #include <esp_pthread.h>
  
 #include "application.h"
@@ -111,32 +112,6 @@
                 return false;
             });
         
-        // Add text mode switching tool for LcdDisplay
-        auto lcd_display = dynamic_cast<LcdDisplay*>(display);
-        if (lcd_display) {
-            AddTool("self.screen.set_text_mode",
-                "设置屏幕显示模式。\n"
-                "`true`：文字模式（显示聊天文本 + 静态表情图）。\n"
-                "`false`：表情模式（全屏表情，不显示聊天文本）。",
-                PropertyList({
-                    Property("text_mode", kPropertyTypeBoolean)
-                }),
-                [lcd_display](const PropertyList& properties) -> ReturnValue {
-                    bool text_mode = properties["text_mode"].value<bool>();
-                    lcd_display->SetTextMode(text_mode);
-                    return true;
-                });
-            
-            AddTool("self.screen.get_text_mode",
-                "获取当前屏幕显示模式。\n"
-                "返回：`true` 表示文字模式，`false` 表示表情模式。",
-                PropertyList(),
-                [lcd_display](const PropertyList& properties) -> ReturnValue {
-                    cJSON *json = cJSON_CreateObject();
-                    cJSON_AddBoolToObject(json, "text_mode", lcd_display->GetTextMode());
-                    return json;
-                });
-        }
     }
  
      auto camera = board.GetCamera();
@@ -360,6 +335,31 @@
                  ESP_LOGI(TAG, "Snapshot screen result: %s", result.c_str());
                  return true;
              });
+
+        AddTool("self.chat_ui.set_mode",
+            "切换聊天UI样式（必须用于实现“聊天UI/样式切换/微信气泡聊天/长文本模式和普通模式切换”）。\n可选值：`default`（默认样式：底部字幕/普通模式）或 `wechat`（微信气泡样式：气泡列表/微信模式/长文本模式）。\n语义约定：用户提到“长文本模式/长对话模式/连续对话模式/微信模式/微信气泡模式”都等价于切换到 `wechat`；提到“普通模式/默认模式/底部字幕模式”等价于切换到 `default`。例如“切换长文本模式”“改成长对话模式”“换回普通模式”都应调用此工具。",
+            PropertyList({
+                Property("mode", kPropertyTypeString)
+            }),
+            [display](const PropertyList& properties) -> ReturnValue {
+                auto* lcd_display = dynamic_cast<LcdDisplay*>(display);
+                if (lcd_display == nullptr) {
+                    return false;
+                }
+
+                std::string mode = properties["mode"].value<std::string>();
+                std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+
+                if (mode == "wechat" || mode == "wechat_chat") {
+                    lcd_display->SetChatUIMode(LcdDisplay::ChatUIMode::Wechat);
+                    return true;
+                }
+
+                lcd_display->SetChatUIMode(LcdDisplay::ChatUIMode::Default);
+                return true;
+            });
          
         AddUserOnlyTool("self.screen.preview_image",
             "在屏幕上预览一张图片（通过 URL 下载后显示）。",

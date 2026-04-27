@@ -16,6 +16,7 @@
 #include "audio_service.h"
 #include "device_state_event.h"
 #include "music_player/music_player.h"
+#include "rgb_lighting.h"
 
 
 #define MAIN_EVENT_SCHEDULE (1 << 0)
@@ -110,6 +111,7 @@ private:
     bool enable_test_mode_ = false;
     std::string appkey_;
     bool mic_disabled_for_next_listening_ = false;
+    bool boot_rgb_active_ = false;
 
     void OnWakeWordDetected();
     void CheckNewVersion(Ota& ota);
