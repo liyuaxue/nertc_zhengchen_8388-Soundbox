@@ -7,7 +7,7 @@ config OTA_URL
         The application will access this URL to check for new firmwares and server address.
 
 choice
-    prompt "Flash Assets"
+    prompt "FLASH_NONE_ASSETS"
     default FLASH_CUSTOM_ASSETS
     help
         Select the assets to flash.
@@ -125,7 +125,7 @@ endchoice
 
 choice NETWORK_MODE
     prompt "Network Mode"
-    default NETWORK_MODE_WIFI_4G_DUAL
+    default NETWORK_MODE_WIFI_ONLY
     help
         Select device network mode.
         仅 WiFi 版本不包含 4G 模块，只通过 WiFi 上网；
@@ -236,7 +236,7 @@ config USE_AUDIO_PROCESSOR
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
-    default n
+    default y
         depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ZHENGCHEN_QUDOU)
     help
         To work properly, device-side AEC requires a clean output reference path from the speaker signal and physical acoustic isolation between the microphone and speaker.
@@ -280,7 +280,7 @@ menu "Camera Configuration"
     
     config XIAOZHI_CAMERA_ALLOW_JPEG_INPUT
         bool "Allow JPEG Input"
-        default n
+        default y
         help
             Allow JPEG Input format for the camera.
 

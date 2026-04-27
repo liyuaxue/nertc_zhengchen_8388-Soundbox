@@ -375,32 +375,32 @@ public:
         InitializeTouchI2c();
         InitializeSpi();
         InitializeSt7789Display();
-        // InitializeTouch();
-        // InitializeAlarmManager();
+        InitializeTouch();
+        InitializeAlarmManager();
         InitializeButtons();
         InitializeConValGpio();
-        // rgb_led_ = std::make_unique<RgbLightingLed>(RGB_LED_GPIO, RGB_LED_COUNT);
-        // rgb_led_mcp_ = std::make_unique<RgbLedController>(RGB_LED_GPIO);
+        rgb_led_ = std::make_unique<RgbLightingLed>(RGB_LED_GPIO, RGB_LED_COUNT);
+        rgb_led_mcp_ = std::make_unique<RgbLedController>(RGB_LED_GPIO);
         power_manager_ = std::make_unique<PowerManager>(CHARGER_DETECT_PIN);
-        // static Dah11Sensor dah11_sensor;
-        // bluetooth_controller_ = std::make_unique<Wt2605cBluetoothController>();
-        // bluetooth_controller_->SetPlaybackUpdateCallback([this](const Wt2605cPlaybackInfo& info) {
-        //     Application::GetInstance().Schedule([this, info]() {
-        //         if (!MusicPlayer::IsMusicUIActive() ||
-        //             Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-        //             return;
-        //         }
-        //         auto* lcd = dynamic_cast<LcdDisplay*>(display_);
-        //         if (lcd == nullptr || lcd->GetMusicPlayerUI() == nullptr) {
-        //             return;
-        //         }
-        //         auto* ui = lcd->GetMusicPlayerUI();
-        //         if (!ui->IsVisible()) {
-        //             return;
-        //         }
-        //         ui->UpdateBluetoothPlaybackState(info.music_name, info.latest_lrc_line, info.cur_time_sec, info.total_time_sec);
-        //     });
-        // });
+        static Dah11Sensor dah11_sensor;
+        bluetooth_controller_ = std::make_unique<Wt2605cBluetoothController>();
+        bluetooth_controller_->SetPlaybackUpdateCallback([this](const Wt2605cPlaybackInfo& info) {
+            Application::GetInstance().Schedule([this, info]() {
+                if (!MusicPlayer::IsMusicUIActive() ||
+                    Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                    return;
+                }
+                auto* lcd = dynamic_cast<LcdDisplay*>(display_);
+                if (lcd == nullptr || lcd->GetMusicPlayerUI() == nullptr) {
+                    return;
+                }
+                auto* ui = lcd->GetMusicPlayerUI();
+                if (!ui->IsVisible()) {
+                    return;
+                }
+                ui->UpdateBluetoothPlaybackState(info.music_name, info.latest_lrc_line, info.cur_time_sec, info.total_time_sec);
+            });
+        });
         GetBacklight()->RestoreBrightness();
 #ifdef CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
         InitializeCamera();

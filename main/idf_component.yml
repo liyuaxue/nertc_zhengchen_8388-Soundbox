@@ -78,6 +78,11 @@ dependencies:
     version: 1.1.0
     rules:
     - if: target in [esp32p4]
+  
+  espressif/iot_usbh_rndis:
+    version: ^0.3.1
+    rules:
+    - if: target in [esp32s3, esp32p4]
 
   ## Required IDF version
   idf:
