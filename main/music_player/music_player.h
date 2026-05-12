@@ -155,7 +155,7 @@ public:
         static MusicPlayer instance;
         return instance;
     }
-public:
+
     int Initialize(AudioCodec* codec, AudioService* audio_service, std::string sd_card_music_path = "");
     bool PlayAirMusicByIndex(int index);
     bool PlayCurrentAirMusic();
@@ -178,13 +178,36 @@ public:
     // 音乐播放 UI 是否处于激活状态（用于控制其它 UI 显示）
     static bool IsMusicUIActive() { return music_ui_active_; }
     static void SetMusicUIActive(bool active) { music_ui_active_ = active; }
-public:
+
+    void UiPreviousTrack();
+    void UiNextTrack();
+    void UiTogglePlayPause();
+    void UiRequestPlayNeteaseHot();
+    void UiPlay();
+    void UiPause();
+    /// 音乐 UI 中间键：播放中显示暂停图标；蓝牙依据 +GETSTA 第二字段==6 为正在播放
+    bool IsTransportShowsPauseIconForUi();
+    void PauseOnlineMusicWhenLeavingUi();
+    bool ShouldShowMusicSourcePicker();
+    /// 来源弹窗选「蓝牙」：先停在线/本地播放，再与网易路由互斥
+    void UiOnSourcePickerChoseBluetoothPath();
+    /// 来源弹窗选「网易」：关闭蓝牙音乐会话，再走在线路由（与蓝牙互斥）
+    void UiOnSourcePickerChoseNeteasePath();
+
+    void StopPlaybackForBluetoothExclusiveMode();
+
     int DataCallback(uint8_t *data, int data_size);
     void InfoCallback(int sample_rate, int channels, int bits);
     void PlayStateCallback(music_player_state_t state);
-    void InterruptPlay();
-    // Called by AudioService/MusicPlayer output path to drive audio-reactive RGB modes.
+    void InterruptPlay(bool turn_led_off = true);
+    void StopExclusiveSourcesForWhiteNoise();
+    bool CanPlayWhiteNoiseType(const char* type_input) const;
+    bool PlayWhiteNoiseByKey(const char* type_input, int duration_minutes);
+    void StopWhiteNoise(bool application_close = true);
+    static bool IsWhiteNoiseActive();
     void OnAudioLevel(uint8_t level_0_255);
+    void PumpBluetoothReactiveRgbLevels();
+
 private:
     MusicPlayer();
     ~MusicPlayer() {}

@@ -86,8 +86,8 @@ public:
     virtual void SendMcpMessage(const std::string& message);
     virtual void SetAISleep() {}
     virtual void SendTTSText(const std::string& text, int interrupt_mode, bool add_context) {}
-    virtual void SendLlmText(const std::string& text) {}
-    virtual void SendLlmImage(const char* img_url, const int32_t img_len, const int compress_type, const std::string& text, int img_type) {}
+    /** @param interrupt_mode NERtc: 1=打断 2=当前交互结束后再处理 3=忙则丢弃 */
+    virtual void SendLlmText(const std::string& text, int interrupt_mode = 1) { (void)text; (void)interrupt_mode; }
 
 protected:
     std::function<void(const cJSON* root)> on_incoming_json_;

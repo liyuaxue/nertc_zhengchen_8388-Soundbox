@@ -27,8 +27,7 @@ LvglDisplay::LvglDisplay() {
                     return;
                 }
                 DisplayLockGuard lock(display);
-                lv_obj_add_flag(display->notification_label_, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_remove_flag(display->status_label_, LV_OBJ_FLAG_HIDDEN);
+                display->OnNotificationTimerDismissedLocked();
             }, display);
         },
         .arg = this,
@@ -95,6 +94,8 @@ LvglDisplay::LvglDisplay() {
     } else {
         ESP_ERROR_CHECK(ret);
     }
+
+    last_set_status_text_ = Lang::Strings::STANDBY;
 }
 
 LvglDisplay::~LvglDisplay() {
@@ -149,16 +150,32 @@ void LvglDisplay::ResetLowBatteryPopup() {
     }
 }
 
-void LvglDisplay::SetStatus(const char* status) {
-    DisplayLockGuard lock(this);
+void LvglDisplay::OnNotificationTimerDismissedLocked() {
+    if (notification_label_ != nullptr) {
+        lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (status_label_ != nullptr) {
+        lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void LvglDisplay::SetStatusLocked(const char* status) {
+    last_set_status_text_ = (status != nullptr) ? status : "";
     if (status_label_ == nullptr) {
         return;
     }
-    lv_label_set_text(status_label_, status);
+    lv_label_set_text(status_label_, status != nullptr ? status : "");
     lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+    if (notification_label_ != nullptr) {
+        lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+    }
 
     last_status_update_time_ = std::chrono::system_clock::now();
+}
+
+void LvglDisplay::SetStatus(const char* status) {
+    DisplayLockGuard lock(this);
+    SetStatusLocked(status);
 }
 
 void LvglDisplay::ShowNotification(const std::string &notification, int duration_ms) {
@@ -184,6 +201,27 @@ void LvglDisplay::ShowNotification(const char* notification, int duration_ms) {
 
     esp_timer_stop(notification_timer_);
     ESP_ERROR_CHECK(esp_timer_start_once(notification_timer_, duration_ms * 1000));
+}
+
+void LvglDisplay::SyncVolumeBarValue(int volume) {
+    DisplayLockGuard lock(this);
+    if (volume_bar_ == nullptr || volume_icon_label_ == nullptr) {
+        return;
+    }
+    if (volume < 0) {
+        volume = 0;
+    }
+    if (volume > 100) {
+        volume = 100;
+    }
+    lv_slider_set_value(volume_bar_, volume, LV_ANIM_OFF);
+    if (volume == 0) {
+        lv_label_set_text(volume_icon_label_, FONT_AWESOME_VOLUME_XMARK);
+    } else if (volume < 50) {
+        lv_label_set_text(volume_icon_label_, FONT_AWESOME_VOLUME_LOW);
+    } else {
+        lv_label_set_text(volume_icon_label_, FONT_AWESOME_VOLUME_HIGH);
+    }
 }
 
 void LvglDisplay::UpdateVolume(int volume) {
@@ -230,7 +268,9 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         }
     }
 
-    esp_pm_lock_acquire(pm_lock_);
+    if (pm_lock_ != nullptr) {
+        esp_pm_lock_acquire(pm_lock_);
+    }
     // 更新电池图标
     int battery_level;
     bool charging, discharging;
@@ -279,29 +319,21 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         }
     }
 
-    // 每 10 秒更新一次网络图标
-    static int seconds_counter = 0;
-    if (update_all || seconds_counter++ % 10 == 0) {
-        // 升级固件时，不读取 4G 网络状态，避免占用 UART 资源
-        auto device_state = Application::GetInstance().GetDeviceState();
-        static const std::vector<DeviceState> allowed_states = {
-            kDeviceStateIdle,
-            kDeviceStateStarting,
-            kDeviceStateWifiConfiguring,
-            kDeviceStateListening,
-            kDeviceStateActivating,
-        };
-        if (std::find(allowed_states.begin(), allowed_states.end(), device_state) != allowed_states.end()) {
-            icon = board.GetNetworkStateIcon();
-            if (network_label_ != nullptr && icon != nullptr && network_icon_ != icon) {
-                DisplayLockGuard lock(this);
-                network_icon_ = icon;
-                lv_label_set_text(network_label_, network_icon_);
+    {
+        const char* net_icon = board.GetNetworkStateIcon();
+        if (network_label_ != nullptr && net_icon != nullptr) {
+            DisplayLockGuard lock(this);
+            const char* cur = lv_label_get_text(network_label_);
+            if (update_all || cur == nullptr || std::strcmp(cur, net_icon) != 0) {
+                network_icon_ = net_icon;
+                lv_label_set_text(network_label_, net_icon);
             }
         }
     }
 
-    esp_pm_lock_release(pm_lock_);
+    if (pm_lock_ != nullptr) {
+        esp_pm_lock_release(pm_lock_);
+    }
 }
 
 void LvglDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {

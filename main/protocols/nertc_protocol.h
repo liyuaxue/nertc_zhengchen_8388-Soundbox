@@ -2,6 +2,7 @@
 #define _NERTC_PROTOCOL_H_
 
 #include <atomic>
+#include <string>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <esp_timer.h>
@@ -33,8 +34,7 @@ public:
     void SendMcpMessage(const std::string& message) override;
     void SetAISleep() override;
     void SendTTSText(const std::string& text, int interrupt_mode, bool add_context) override;
-    void SendLlmText(const std::string& text) override;
-    void SendLlmImage(const char* img_url, const int32_t img_len, const int compress_type, const std::string& text, int img_type) override;
+    void SendLlmText(const std::string& text, int interrupt_mode = 1) override;
 
 private:
     void RequestChecksum(std::string& checksum);

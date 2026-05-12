@@ -73,10 +73,18 @@ bool Settings::GetBool(const std::string& key, bool default_value) {
     }
 
     uint8_t value;
-    if (nvs_get_u8(nvs_handle_, key.c_str(), &value) != ESP_OK) {
-        return default_value;
+    esp_err_t err = nvs_get_u8(nvs_handle_, key.c_str(), &value);
+    if (err == ESP_OK) {
+        return value != 0;
     }
-    return value != 0;
+    // 兼容旧数据：若曾用 i32 写入同一键，u8 读取会类型不匹配
+    if (err == ESP_ERR_NVS_TYPE_MISMATCH) {
+        int32_t i32 = 0;
+        if (nvs_get_i32(nvs_handle_, key.c_str(), &i32) == ESP_OK) {
+            return i32 != 0;
+        }
+    }
+    return default_value;
 }
 
 void Settings::SetBool(const std::string& key, bool value) {

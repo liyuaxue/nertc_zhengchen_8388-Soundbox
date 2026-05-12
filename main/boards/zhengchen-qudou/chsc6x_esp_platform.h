@@ -11,10 +11,9 @@
 // 简化：最多支持 2 点
 #define CHSC6X_MAX_POINTS_NUM  2
 
-// 原始坐标分辨率（读寄存器出来的坐标范围），
-// 会在上层根据 TOUCH_RAW_MAX_X/Y 做缩放或直接映射。
-#define CHSC6X_RES_MAX_X       1080
-#define CHSC6X_RES_MAX_Y       2340
+/* 与芯片上报一致：原生 320×480（见 board config.h 说明） */
+#define CHSC6X_RES_MAX_X       320
+#define CHSC6X_RES_MAX_Y       480
 
 // 复位模式（与参考实现语义保持一致）
 typedef enum {

@@ -8,6 +8,7 @@
 #include <esp_partition.h>
 #include <esp_app_desc.h>
 #include <esp_ota_ops.h>
+#include <esp_heap_caps.h>
 #if CONFIG_IDF_TARGET_ESP32P4
 #include "esp_wifi_remote.h"
 #endif
@@ -157,8 +158,28 @@ void SystemInfo::PrintTaskList() {
     ESP_LOGI(TAG, "Task list: \n%s", buffer);
 }
 
-void SystemInfo::PrintHeapStats() {
-    int free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    int min_free_sram = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
-    ESP_LOGI(TAG, "free sram: %u minimal sram: %u", free_sram, min_free_sram);
+void SystemInfo::PrintHeapStats(const char* label) {
+    const unsigned free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const unsigned min_free_sram = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    const size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+#if CONFIG_SPIRAM
+    const unsigned free_spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    const unsigned min_spiram = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
+    const size_t largest_spiram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    if (label != nullptr) {
+        ESP_LOGI(TAG, "[%s] int: free=%u min=%u largest_blk=%u | spiram: free=%u min=%u largest_blk=%u",
+                 label, free_sram, min_free_sram, (unsigned)largest_int,
+                 free_spiram, min_spiram, (unsigned)largest_spiram);
+    } else {
+        ESP_LOGI(TAG, "int: free=%u min=%u largest_blk=%u | spiram: free=%u min=%u largest_blk=%u",
+                 free_sram, min_free_sram, (unsigned)largest_int,
+                 free_spiram, min_spiram, (unsigned)largest_spiram);
+    }
+#else
+    if (label != nullptr) {
+        ESP_LOGI(TAG, "[%s] int: free=%u min=%u largest_blk=%u", label, free_sram, min_free_sram, (unsigned)largest_int);
+    } else {
+        ESP_LOGI(TAG, "int: free=%u min=%u largest_blk=%u", free_sram, min_free_sram, (unsigned)largest_int);
+    }
+#endif
 }

@@ -28,7 +28,6 @@ typedef enum {
     RGB_LIGHTING_MODE_BOUNCE,
     RGB_LIGHTING_MODE_COMET_RAINBOW,
     RGB_LIGHTING_MODE_FIRE,
-    RGB_LIGHTING_MODE_VU_METER,     // audio level bar (needs map)
     RGB_LIGHTING_MODE_LARSON,       // KITT scanner (1D)
     RGB_LIGHTING_MODE_CONFETTI,     // colorful confetti (1D)
     RGB_LIGHTING_MODE_BEAT_PULSE,   // level-reactive pulse (1D)
@@ -83,6 +82,10 @@ esp_err_t rgb_lighting_show(rgb_lighting_t *ctx);
 esp_err_t rgb_lighting_set_mode(rgb_lighting_t *ctx, rgb_lighting_mode_t mode);
 rgb_lighting_mode_t rgb_lighting_get_mode(rgb_lighting_t *ctx);
 esp_err_t rgb_lighting_next_mode(rgb_lighting_t *ctx);
+/** True while solid/set_all/clear override is active (animated mode paused until next set_mode). */
+bool rgb_lighting_get_manual_override(rgb_lighting_t *ctx);
+/** If manual_override (solid buffer), copies LED0 RGB into out for UI sync; otherwise false. */
+bool rgb_lighting_get_manual_solid_sample(rgb_lighting_t *ctx, rgb_lighting_color_t *out);
 
 // Animation driving
 // If you don't start the background task, call tick() periodically (e.g. every 10-20ms).

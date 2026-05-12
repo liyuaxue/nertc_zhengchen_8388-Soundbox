@@ -12,22 +12,37 @@
 #include "mcp_server.h"
 #include "assets.h"
 #include "settings.h"
+#include "music_rgb_lighting_prefs.h"
 #include "led/rgb_lighting_led.h"
 #include "boards/zhengchen-qudou/wt2605c_bluetooth_controller.h"
 #ifdef HAVE_LVGL
 #include "display/lcd_display.h"
+#include <lvgl.h>
+#if defined(CONFIG_USE_MUSIC_PLAYER)
+#include "display/music_player_ui.h"
+#endif
+#if defined(CONFIG_ENABLE_SCHEDULE_REMINDER) && CONFIG_ENABLE_SCHEDULE_REMINDER
+#include "display/clock_desktop_ui.h"
+#endif
+#endif
+
+#if defined(CONFIG_ENABLE_SCHEDULE_REMINDER) && CONFIG_ENABLE_SCHEDULE_REMINDER
+#include "features/schedule_reminder/schedule_reminder.h"
+#if defined(CONFIG_ENABLE_SCHEDULE_MCP_TOOLS) && CONFIG_ENABLE_SCHEDULE_MCP_TOOLS
+#include "features/schedule_reminder/schedule_manager.h"
+#endif
 #endif
 
 #include <cstring>
+#include <cinttypes>
 #include <esp_log.h>
 #include <cJSON.h>
 #include <driver/gpio.h>
 #include <arpa/inet.h>
 #include <font_awesome.h>
 #include <esp_random.h>
-
-#include <esp32_camera.h>
-#include <mbedtls/base64.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #define TAG "Application"
 
@@ -80,35 +95,12 @@ Application::Application() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
-
-    // Create timer for handling "llm image sent" timeout
-    esp_timer_create_args_t llm_image_sent_timer_args = {
-        .callback = [](void* arg) {
-            Application* app = (Application*)arg;
-            app->Schedule([app]() {
-                if (app->device_state_ == kDeviceStateListening) {
-                    ESP_LOGI(TAG, "No response after 'llm image sent', switching to idle state");
-                    app->SetDeviceState(kDeviceStateIdle);
-                    app->audio_service_.PlaySound(Lang::Sounds::OGG_FAILED);
-                }
-            });
-        },
-        .arg = this,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "llm_image_sent_timer",
-        .skip_unhandled_events = true
-    };
-    esp_timer_create(&llm_image_sent_timer_args, &llm_image_sent_timer_handle_);
 }
 
 Application::~Application() {
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
-    }
-    if (llm_image_sent_timer_handle_ != nullptr) {
-        esp_timer_stop(llm_image_sent_timer_handle_);
-        esp_timer_delete(llm_image_sent_timer_handle_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -201,6 +193,27 @@ void Application::CheckNewVersion(Ota& ota) {
         retry_count = 0;
         retry_delay = 10; // 重置重试延迟时间
 
+        activation_needs_binding_qr_ = ota.HasActivationCode();
+        if (activation_needs_binding_qr_) {
+            activation_display_message_ = ota.GetActivationMessage();
+        } else {
+            activation_display_message_.clear();
+        }
+#ifdef HAVE_LVGL
+        Schedule([]() {
+            auto* lcd = dynamic_cast<LcdDisplay*>(Board::GetInstance().GetDisplay());
+            if (lcd == nullptr) {
+                return;
+            }
+            if (Application::GetInstance().ActivationNeedsBindingQr()) {
+                lcd->SetUiSurface(LcdDisplay::UiSurface::AiSession);
+                lcd->RefreshEmotionForCurrentDeviceState();
+            } else if (Application::GetInstance().GetDeviceState() == kDeviceStateActivating) {
+                lcd->SetUiSurface(LcdDisplay::UiSurface::Home);
+            }
+        });
+#endif
+
         if (ota.HasNewVersion()) {
             if (UpgradeFirmware(ota)) {
                 return; // This line will never be reached after reboot
@@ -211,6 +224,8 @@ void Application::CheckNewVersion(Ota& ota) {
         // No new version, mark the current version as valid
         ota.MarkCurrentVersionValid();
         if (!ota.HasActivationCode() && !ota.HasActivationChallenge()) {
+            activation_needs_binding_qr_ = false;
+            activation_display_message_.clear();
             xEventGroupSetBits(event_group_, MAIN_EVENT_CHECK_NEW_VERSION_DONE);
             // Exit the loop if done checking new version
             break;
@@ -227,6 +242,8 @@ void Application::CheckNewVersion(Ota& ota) {
             ESP_LOGI(TAG, "Activating... %d/%d", i + 1, 10);
             esp_err_t err = ota.Activate();
             if (err == ESP_OK) {
+                activation_needs_binding_qr_ = false;
+                activation_display_message_.clear();
                 xEventGroupSetBits(event_group_, MAIN_EVENT_CHECK_NEW_VERSION_DONE);
                 break;
             } else if (err == ESP_ERR_TIMEOUT) {
@@ -242,6 +259,8 @@ void Application::CheckNewVersion(Ota& ota) {
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
+    activation_display_message_ = message;
+
     struct digit_sound {
         char digit;
         const std::string_view& sound;
@@ -260,7 +279,11 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
     }};
 
     // This sentence uses 9KB of SRAM, so we need to wait for it to finish
+#ifdef HAVE_LVGL
+    Alert(Lang::Strings::ACTIVATION, "", "link", Lang::Sounds::OGG_ACTIVATION);
+#else
     Alert(Lang::Strings::ACTIVATION, message.c_str(), "link", Lang::Sounds::OGG_ACTIVATION);
+#endif
 
     for (const auto& digit : code) {
         auto it = std::find_if(digit_sounds.begin(), digit_sounds.end(),
@@ -291,10 +314,42 @@ void Application::DismissAlert() {
     }
 }
 
+void Application::EnterAiSession() {
+#ifdef CONFIG_USE_MUSIC_PLAYER
+    /* 含白噪音：IsMusicUIActive 常为 false，需单独判断 IsWhiteNoiseActive */
+    if (MusicPlayer::IsMusicUIActive() || MusicPlayer::IsWhiteNoiseActive()) {
+        MusicPlayer::GetInstance().InterruptPlay();
+    }
+#endif
+    if (!protocol_) {
+        ESP_LOGE(TAG, "Protocol not initialized");
+        return;
+    }
+    if (device_state_ != kDeviceStateIdle) {
+        return;
+    }
+    Schedule([this]() {
+        Wt2605cBluetoothController::PauseForAiWakeup();
+        if (!protocol_->IsAudioChannelOpened()) {
+            SetDeviceState(kDeviceStateConnecting);
+            if (!protocol_->OpenAudioChannel()) {
+                auto display = Board::GetInstance().GetDisplay();
+                if (display != nullptr) {
+                    display->SetEmotion("error");
+                }
+                return;
+            }
+            ai_sleep_ = false;
+        }
+
+        SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+    });
+}
+
 void Application::ToggleChatState() {
 #ifdef CONFIG_USE_MUSIC_PLAYER
     // Avoid turning off user-controlled RGB when no music/white-noise session is active.
-    if (MusicPlayer::IsMusicUIActive()) {
+    if (MusicPlayer::IsMusicUIActive() || MusicPlayer::IsWhiteNoiseActive()) {
         MusicPlayer::GetInstance().InterruptPlay();
     }
 #endif
@@ -317,23 +372,7 @@ void Application::ToggleChatState() {
     }
 
     if (device_state_ == kDeviceStateIdle) {
-        Schedule([this]() {
-            Wt2605cBluetoothController::PauseForAiWakeup();
-            if (!protocol_->IsAudioChannelOpened()) {
-                SetDeviceState(kDeviceStateConnecting);
-                if (!protocol_->OpenAudioChannel()) {
-                    // 连接失败，设置表情为error
-                    auto display = Board::GetInstance().GetDisplay();
-                    if (display != nullptr) {
-                        display->SetEmotion("error");
-                    }
-                    return;
-                }
-                ai_sleep_ = false;
-            }
-
-            SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
-        });
+        EnterAiSession();
     } else if (device_state_ == kDeviceStateSpeaking) {
         Schedule([this]() {
             AbortSpeaking(kAbortReasonNone);
@@ -417,8 +456,9 @@ void Application::Start() {
     auto& assets = Assets::GetInstance();
     if (assets.partition_valid() && assets.checksum_valid()) {
         assets.Apply();
+        SystemInfo::PrintHeapStats("after_assets_apply");
     }
-    
+
     SetDeviceState(kDeviceStateStarting);
 
     // Boot effect: pick a random RGB mode during initialization.
@@ -437,13 +477,17 @@ void Application::Start() {
         boot_rgb_active_ = true;
     }
 
-    // Print board name/version info
-    display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
+    // 音乐 RGB 偏好存 NVS；必须在 LVGL 任务跑之前于主线程预加载，否则灯光页「切音乐模式」会在 lvgl 栈上 nvs_get 触发
+    // esp_task_stack_is_sane_cache_disabled() 断言（见 MusicRgbLightingPrefs::SetRandomPerTrackEnabled / LoadUnlocked）。
+    MusicRgbLightingPrefs::EnsureLoaded();
+
+    ESP_LOGI(TAG, "%s", SystemInfo::GetUserAgent().c_str());
 
     /* Setup the audio service */
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
     audio_service_.Start();
+    SystemInfo::PrintHeapStats("after_audio_start");
 
     AudioServiceCallbacks callbacks;
     callbacks.on_send_queue_available = [this]() {
@@ -488,7 +532,7 @@ void Application::Start() {
     CheckNewVersion(ota);
     int interrupteMode = ota.GetOtaAgentInterruptMode();
     agent_interrupt_mode_ = interrupteMode;
-    aec_mode_ = interrupteMode == 0 ? kAecOff : kAecOnDeviceSide;
+    aec_mode_ = interrupteMode == 0 ? kAecOff : aec_mode_;
     // Save AEC mode to Settings so GetAppliedOutputVolume() can read it correctly
     Settings aec_settings("aec", true);
     aec_settings.SetInt("mode", static_cast<int32_t>(aec_mode_));
@@ -503,7 +547,8 @@ void Application::Start() {
 #ifdef CONFIG_USE_MUSIC_PLAYER
     if (ota.GetSupportAirMusicPlayer() && (Board::GetInstance().GetBoardType() != "ml307" || ota.GetSupportAirMusicIn4G())){
         MusicPlayer::GetInstance().Initialize(codec, &audio_service_);
-    } 
+        SystemInfo::PrintHeapStats("after_music_player_init");
+    }
 #endif
     // Initialize the protocol
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
@@ -512,6 +557,10 @@ void Application::Start() {
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
     mcp_server.AddUserOnlyTools();
+
+#if defined(CONFIG_ENABLE_SCHEDULE_REMINDER) && CONFIG_ENABLE_SCHEDULE_REMINDER
+    InitializeScheduleReminder();
+#endif
 
 #if CONFIG_CONNECTION_TYPE_NERTC
     protocol_ = std::make_unique<NeRtcProtocol>();
@@ -522,6 +571,7 @@ void Application::Start() {
 
     protocol_->OnConnected([this]() {
         DismissAlert();
+        signaling_transport_ready_.store(true, std::memory_order_relaxed);
     });
 
     protocol_->OnNetworkError([this](const std::string& message) {
@@ -576,29 +626,16 @@ void Application::Start() {
         if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
-                // Check if there's an active timer waiting for response after "llm image sent"
-                bool has_active_timer = false;
-            if (llm_image_sent_timer_handle_ != nullptr) {
-                if (esp_timer_is_active(llm_image_sent_timer_handle_)) {
-                    has_active_timer = true;
-                    esp_timer_stop(llm_image_sent_timer_handle_);
-                    ESP_LOGI(TAG, "Received TTS start after 'llm image sent', switching to speaking state");
-                }
-            }
+                // 开始新的 TTS，清空旧的尾巴窗口
+                tts_tail_deadline_us_.store(0);
 
-            // 开始新的 TTS，清空旧的尾巴窗口
-            tts_tail_deadline_us_.store(0);
-
-            current_pedding_speaking_.store(true);
-                if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening){
+                current_pedding_speaking_.store(true);
+                if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
                     audio_service_.ResetDecoder(); //这里涉及到任务投递执行，所有resetdecoder需要提前做。不然前面一两帧音频都丢失
                 }
-                Schedule([this, has_active_timer]() {
+                Schedule([this]() {
                     aborted_ = false;
-                    // If timer was active (waiting for response after "llm image sent") and we're in listening state, switch to speaking
-                    if (has_active_timer && device_state_ == kDeviceStateListening) {
-                        SetDeviceState(kDeviceStateSpeaking);
-                    } else if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
+                    if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
                         SetDeviceState(kDeviceStateSpeaking);
                     }
                 });
@@ -630,17 +667,7 @@ void Application::Start() {
                 if (cJSON_IsString(text)) {
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
                     
-                    // 检查是否有等待响应的定时器
-                    bool has_active_timer = false;
-                    if (llm_image_sent_timer_handle_ != nullptr) {
-                        if (esp_timer_is_active(llm_image_sent_timer_handle_)) {
-                            has_active_timer = true;
-                            esp_timer_stop(llm_image_sent_timer_handle_);
-                            ESP_LOGI(TAG, "Received sentence_start after 'llm image sent', will switch to speaking when TTS starts");
-                        }
-                    }
-                    
-                    Schedule([this, message = std::string(text->valuestring), has_active_timer]() {
+                    Schedule([this, message = std::string(text->valuestring)]() {
                         auto display = Board::GetInstance().GetDisplay();
                         if (display != nullptr) {
                             display->SetChatMessage("assistant", message.c_str());
@@ -654,17 +681,6 @@ void Application::Start() {
                 std::string message = text->valuestring;
                 ESP_LOGI(TAG, ">> %s", message.c_str());
                 
-                // Check if this is "llm image sent" message and device is in listening state
-                if (message == "llm image sent" && device_state_ == kDeviceStateListening) {
-                    ESP_LOGI(TAG, "Received 'llm image sent' in listening state, starting 15s timer");
-                    if (llm_image_sent_timer_handle_ != nullptr) {
-                        // Stop any existing timer first
-                        esp_timer_stop(llm_image_sent_timer_handle_);
-                        // Start 15 second timer
-                        esp_timer_start_once(llm_image_sent_timer_handle_, 15 * 1000 * 1000);
-                    }
-                }
-                
                 Schedule([this, message]() {
                     auto display = Board::GetInstance().GetDisplay();
                     if (display != nullptr) {
@@ -673,32 +689,28 @@ void Application::Start() {
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
-            // Check if there's an active timer waiting for response after "llm image sent"
-            bool has_active_timer = false;
-            if (llm_image_sent_timer_handle_ != nullptr) {
-                if (esp_timer_is_active(llm_image_sent_timer_handle_)) {
-                    has_active_timer = true;
-                    esp_timer_stop(llm_image_sent_timer_handle_);
-                    ESP_LOGI(TAG, "Received LLM message after 'llm image sent', switching to speaking state");
-                }
-            }
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([this, emotion_str = std::string(emotion->valuestring), has_active_timer]() {
+                Schedule([this, emotion_str = std::string(emotion->valuestring)]() {
                     auto display = Board::GetInstance().GetDisplay();
                     if (display != nullptr) {
                         display->SetEmotion(emotion_str.c_str());
-                    }
-                    // If timer was active and we're still in listening state, switch to speaking
-                    if (has_active_timer && device_state_ == kDeviceStateListening) {
-                        SetDeviceState(kDeviceStateSpeaking);
                     }
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
             if (cJSON_IsObject(payload)) {
-                McpServer::GetInstance().ParseMessage(payload);
+                // NERTC 可能在 sys_evt 等栈很小的上下文里回调 OnIncomingJson；MCP 解析 + JSON 回复
+                // 在同栈上执行易触发栈溢出，放到主循环任务执行。
+                char* printed = cJSON_PrintUnformatted(payload);
+                if (printed != nullptr) {
+                    std::string payload_str(printed);
+                    cJSON_free(printed);
+                    Schedule([payload_str = std::move(payload_str)]() {
+                        McpServer::GetInstance().ParseMessage(payload_str);
+                    });
+                }
             }
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
@@ -763,7 +775,7 @@ void Application::Start() {
         boot_rgb_active_ = false;
     }
 
-    SystemInfo::PrintHeapStats();
+    SystemInfo::PrintHeapStats("startup_ready");
     SetDeviceState(kDeviceStateIdle);
 
     has_server_time_ = ota.HasServerTime();
@@ -775,6 +787,11 @@ void Application::Start() {
         // Play the success sound to indicate the device is ready
         audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
     }
+}
+
+bool Application::IsBackgroundWeatherFetchAllowed() const {
+    return signaling_transport_ready_.load(std::memory_order_relaxed) &&
+           audio_service_.IsWakeWordRunning();
 }
 
 // Add a async task to MainLoop
@@ -845,13 +862,13 @@ void Application::MainEventLoop() {
             if (clock_ticks_ % 10 == 0) {
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
                 // SystemInfo::PrintTaskList();
-                SystemInfo::PrintHeapStats();
+                SystemInfo::PrintHeapStats("periodic");
             }
 
             if (ai_sleep_ && (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening)) {
                 Schedule([this]() {
-                    ESP_LOGI(TAG, "AI sleep mode, close the audio channel");
-                    if (protocol_) {
+                    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                        ESP_LOGI(TAG, "AI sleep mode, close the audio channel");
                         protocol_->CloseAudioChannel();
                     }
                     ai_sleep_ = false;
@@ -1162,6 +1179,80 @@ void Application::SendMcpMessage(const std::string& payload) {
     }
 }
 
+#if defined(CONFIG_USE_MUSIC_PLAYER)
+namespace {
+#if defined(HAVE_LVGL)
+void ShowMusicPlayerUiHintIfVisible(const char* text) {
+    auto* display = Board::GetInstance().GetDisplay();
+    auto* lcd = dynamic_cast<LcdDisplay*>(display);
+    if (lcd == nullptr) {
+        return;
+    }
+    auto* ui = lcd->GetMusicPlayerUI();
+    if (ui == nullptr || !ui->IsVisible()) {
+        return;
+    }
+    DisplayLockGuard lock(lcd);
+    ui->ShowHintPopup(text, 3500);
+}
+#else
+void ShowMusicPlayerUiHintIfVisible(const char*) {}
+#endif
+}  // namespace
+
+bool Application::TryBeginNeteaseHotMusicRequest() {
+    const int64_t now_us = esp_timer_get_time();
+    static int64_t last_us = 0;
+    constexpr int64_t kDebounceUs = 4LL * 1000 * 1000;
+    if (last_us != 0 && (now_us - last_us) < kDebounceUs) {
+        ESP_LOGW(TAG,
+                 "Netease hot: debounced (duplicate tool/SendLlmText loop?), %" PRId64 " us since last",
+                 static_cast<int64_t>(now_us - last_us));
+        return false;
+    }
+    last_us = now_us;
+    return true;
+}
+
+void Application::RequestNeteaseHotMusicFromUi(int nertc_llm_interrupt_mode, int delay_before_prompt_ms) {
+    auto work = [this, nertc_llm_interrupt_mode, delay_before_prompt_ms]() {
+        if (protocol_ == nullptr) {
+            ShowMusicPlayerUiHintIfVisible("服务未就绪");
+            return;
+        }
+#if !CONFIG_CONNECTION_TYPE_NERTC
+        ShowMusicPlayerUiHintIfVisible("当前连接方式不支持一键热门");
+        return;
+#else
+        if (delay_before_prompt_ms > 0) {
+            vTaskDelay(pdMS_TO_TICKS(delay_before_prompt_ms));
+        }
+        if (!protocol_->IsAudioChannelOpened()) {
+            SetDeviceState(kDeviceStateConnecting);
+            if (!protocol_->OpenAudioChannel()) {
+                ESP_LOGE(TAG, "RequestNeteaseHotMusicFromUi: OpenAudioChannel failed");
+                SetDeviceState(kDeviceStateIdle);
+                ShowMusicPlayerUiHintIfVisible("无法连接 AI，请检查网络或先唤醒设备");
+                return;
+            }
+            ai_sleep_ = false;
+        }
+        static const char kPrompt[] =
+            u8"【设备音乐界面·系统指令】请检索并播放网易云音乐热门（热歌榜）。仅允许通过 songSearch 下发歌单 JSON；"
+            u8"need_confirm 必须为 false 以立即播放。\n"
+            u8"直接输出 songSearch 即可，无需其它工具。";
+        protocol_->SendLlmText(std::string(kPrompt), nertc_llm_interrupt_mode);
+#endif
+    };
+
+    if (xTaskGetCurrentTaskHandle() == main_event_loop_task_handle_) {
+        work();
+    } else {
+        Schedule(std::move(work));
+    }
+}
+#endif  // CONFIG_USE_MUSIC_PLAYER
+
 void Application::SetAecMode(AecMode mode) {
     aec_mode_ = mode;
     Settings settings("aec", true);
@@ -1173,17 +1264,14 @@ void Application::SetAecMode(AecMode mode) {
         case kAecOff:
             audio_service_.EnableDeviceAec(false);
             display->ShowNotification(Lang::Strings::RTC_MODE_OFF);
-            audio_service_.PlaySound(Lang::Sounds::OGG_AEC_OFF);
             break;
         case kAecOnServerSide:
             audio_service_.EnableDeviceAec(false);
             display->ShowNotification(Lang::Strings::RTC_MODE_ON);
-            audio_service_.PlaySound(Lang::Sounds::OGG_AEC_ON);
             break;
         case kAecOnDeviceSide:
             audio_service_.EnableDeviceAec(true);
             display->ShowNotification(Lang::Strings::RTC_MODE_ON);
-            audio_service_.PlaySound(Lang::Sounds::OGG_AEC_ON);
             break;
 #if CONFIG_USE_NERTC_SERVER_AEC
         case kAecOnNertc:
@@ -1210,78 +1298,6 @@ void Application::SetAecMode(AecMode mode) {
 
 void Application::PlaySound(const std::string_view& sound) {
     audio_service_.PlaySound(sound);
-}
-
-void Application::PhotoExplain(const std::string& request, const std::string& pre_answer, bool network_image) {
-    if (network_image) { // 测试代码
-        Schedule([this, request]() {
-            std::string img_url = "https://pics5.baidu.com/feed/5ab5c9ea15ce36d3f5f01f21f488f897e850b1b3.jpeg";
-            protocol_->SendLlmImage(img_url.c_str(), img_url.size(), 0, request, 1);
-        });
-    } else {
-        Schedule([this, request, pre_answer]() {
-            if (!pre_answer.empty()) {
-                protocol_->SendTTSText(pre_answer, 2, false);
-            }
-
-            Camera* camera = Board::GetInstance().GetCamera();
-            if (camera) {
-                camera->Capture();
-                JpegChunk jpeg = {nullptr, 0};
-                if (camera->GetCapturedJpeg(jpeg.data, jpeg.len)) {
-                    ESP_LOGI(TAG, "Captured JPEG size: %d", jpeg.len);
-
-                    // 检查输入参数有效性
-                    if (!jpeg.data || jpeg.len == 0) {
-                        ESP_LOGE(TAG, "Invalid JPEG data: data=%p, len=%d", jpeg.data, jpeg.len);
-                        if (jpeg.data) {
-                            heap_caps_free(jpeg.data);
-                        }
-                        return;
-                    }
-
-                    const char* image_format = "data:image/jpeg;base64,";
-
-                    // 计算需要的Base64缓冲区大小 (输入长度 * 4/3 + 填充)
-                    size_t olen = ((jpeg.len + 2) / 3) * 4 + strlen(image_format) + 1;  // +1 for null terminator
-
-                    // 分配内存并检查是否成功
-                    unsigned char *base64_image = (uint8_t*)heap_caps_aligned_alloc(16, olen, MALLOC_CAP_SPIRAM);
-                    if (!base64_image) {
-                        ESP_LOGE(TAG, "Failed to allocate memory for base64 encoding: %u bytes", olen);
-                        if (jpeg.data) {
-                            heap_caps_free(jpeg.data);
-                        }
-                        return;
-                    }
-
-                    // 清零缓冲区
-                    memset(base64_image, 0, olen);
-
-                    // 添加Base64前缀
-                    strcpy((char *)base64_image, image_format);
-
-                    // 进行Base64编码
-                    size_t encoded_size = 0;
-                    int ret = mbedtls_base64_encode(base64_image + strlen(image_format), olen - strlen(image_format), &encoded_size, jpeg.data, jpeg.len);
-                    if (ret == 0) {
-                        protocol_->SendLlmImage((const char *)base64_image, strlen(image_format) + encoded_size, 0, request, 0);
-                        ESP_LOGI(TAG, "Successfully encoded JPEG to base64, size: %u", olen);
-                    } else {
-                        ESP_LOGE(TAG, "mbedtls_base64_encode failed: %d", ret);
-                    }
-
-                    // 释放内存
-                    heap_caps_free(base64_image);
-                    if (jpeg.data) {
-                        heap_caps_free(jpeg.data);
-                    }
-                } else {
-                    ESP_LOGE(TAG, "Failed to get captured JPEG");
-                }
-            }
-        });
-    }
 }
 
 void Application::SetAISleep() {
@@ -1334,6 +1350,148 @@ void Application::Close() {
     }
 
     Schedule([this]() {
-        protocol_->CloseAudioChannel();
+        if (protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
     });
 }
+
+#if defined(CONFIG_ENABLE_SCHEDULE_REMINDER) && CONFIG_ENABLE_SCHEDULE_REMINDER
+
+void Application::InitializeScheduleReminder() {
+    auto& schedule_reminder = ScheduleReminder::GetInstance();
+    schedule_reminder.SetReminderCallback([this](const ScheduleItem& item) { this->OnScheduleTriggered(item); });
+
+    if (!schedule_reminder.Initialize()) {
+        ESP_LOGE(TAG, "Failed to initialize schedule reminder");
+        return;
+    }
+
+#if defined(CONFIG_ENABLE_SCHEDULE_MCP_TOOLS) && CONFIG_ENABLE_SCHEDULE_MCP_TOOLS
+    ScheduleManager::RegisterMcpTools();
+#endif
+
+    ESP_LOGI(TAG, "Schedule reminder initialized");
+}
+
+void Application::OnScheduleTriggered(const ScheduleItem& item) {
+    char message[256];
+    if (item.description.empty()) {
+        snprintf(message, sizeof(message), "%s", item.title.c_str());
+    } else {
+        snprintf(message, sizeof(message), "%s - %s", item.title.c_str(), item.description.c_str());
+    }
+
+    std::string message_str(message);
+    Schedule([this, message_str, item]() {
+        SetDeviceState(kDeviceStateIdle);
+#if defined(HAVE_LVGL) && HAVE_LVGL
+        if (auto* lcd = dynamic_cast<LcdDisplay*>(Board::GetInstance().GetDisplay())) {
+            schedule_reminder_active_id_ = item.id;
+            lcd->SetUiSurface(LcdDisplay::UiSurface::Home);
+            if (ClockDesktopUI* clock_ui = lcd->GetClockDesktopUI()) {
+                clock_ui->Update();
+            }
+            {
+                DisplayLockGuard lock(lcd);
+                lcd->ShowScheduleReminderPopup(message_str);
+            }
+            StartScheduleReminderAlertSoundLoop();
+            return;
+        }
+#endif
+        schedule_reminder_active_id_ = item.id;
+        Alert("日程提醒", message_str.c_str(), "neutral", Lang::Sounds::OGG_BELL);
+    });
+}
+
+void Application::ScheduleReminderSoundTimerCb(void* arg) {
+    auto* app = static_cast<Application*>(arg);
+    if (app == nullptr || app->schedule_reminder_sound_stop_.load(std::memory_order_acquire)) {
+        return;
+    }
+    app->GetAudioService().PlaySound(Lang::Sounds::OGG_BELL);
+    const int total_bells = app->schedule_reminder_bells_done_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (total_bells >= 10) {
+        app->StopScheduleReminderAlertSoundLoop();
+        app->Schedule([app]() { app->OnScheduleReminderBellLimitReached(); });
+    }
+}
+
+void Application::EnsureScheduleReminderSoundTimerCreated() {
+    if (schedule_reminder_sound_timer_ != nullptr) {
+        return;
+    }
+    esp_timer_create_args_t args = {};
+    args.callback = &Application::ScheduleReminderSoundTimerCb;
+    args.arg = this;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "sched_rem_snd";
+    esp_err_t err = esp_timer_create(&args, &schedule_reminder_sound_timer_);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "schedule reminder sound timer create failed: %s", esp_err_to_name(err));
+        schedule_reminder_sound_timer_ = nullptr;
+    }
+}
+
+void Application::StartScheduleReminderAlertSoundLoop() {
+    StopScheduleReminderAlertSoundLoop();
+    schedule_reminder_sound_stop_.store(false, std::memory_order_release);
+    schedule_reminder_bells_done_.store(1, std::memory_order_release);
+    EnsureScheduleReminderSoundTimerCreated();
+    GetAudioService().PlaySound(Lang::Sounds::OGG_BELL);
+    if (schedule_reminder_sound_timer_ != nullptr) {
+        constexpr int64_t k_period_us = 3500000;
+        esp_timer_stop(schedule_reminder_sound_timer_);
+        esp_err_t err = esp_timer_start_periodic(schedule_reminder_sound_timer_, k_period_us);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "schedule reminder sound timer start failed: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+void Application::OnScheduleReminderBellLimitReached() {
+    std::string id = schedule_reminder_active_id_;
+    if (!id.empty()) {
+        const ScheduleError err = ScheduleReminder::GetInstance().RemoveSchedule(id);
+        if (err != ScheduleError::kSuccess && err != ScheduleError::kNotFound) {
+            ESP_LOGW(TAG, "schedule reminder auto-remove id=%s err=%d", id.c_str(), static_cast<int>(err));
+        }
+        schedule_reminder_active_id_.clear();
+    }
+#if defined(HAVE_LVGL) && HAVE_LVGL
+    if (auto* lcd = dynamic_cast<LcdDisplay*>(Board::GetInstance().GetDisplay())) {
+        if (ClockDesktopUI* clock_ui = lcd->GetClockDesktopUI()) {
+            clock_ui->Update();
+        }
+    }
+#endif
+}
+
+void Application::StopScheduleReminderAlertSoundLoop() {
+    schedule_reminder_sound_stop_.store(true, std::memory_order_release);
+    if (schedule_reminder_sound_timer_ != nullptr) {
+        esp_timer_stop(schedule_reminder_sound_timer_);
+    }
+    GetAudioService().ResetDecoder();
+}
+
+void Application::DismissScheduleReminderPopup() {
+    StopScheduleReminderAlertSoundLoop();
+    schedule_reminder_active_id_.clear();
+#if defined(HAVE_LVGL) && HAVE_LVGL
+    auto* lcd = dynamic_cast<LcdDisplay*>(Board::GetInstance().GetDisplay());
+    if (lcd != nullptr) {
+        lv_async_call(
+            [](void* p) {
+                auto* self = static_cast<LcdDisplay*>(p);
+                if (self != nullptr) {
+                    self->HideScheduleReminderPopupInLvglTask();
+                }
+            },
+            lcd);
+    }
+#endif
+}
+
+#endif

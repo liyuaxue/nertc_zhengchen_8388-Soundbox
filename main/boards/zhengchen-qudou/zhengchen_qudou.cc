@@ -1,5 +1,4 @@
 #include "device_state.h"
-#include "alarm.h"
 #include "dual_network_board.h"
 #include "boards/common/rgb_led_controller.h"
 #include "codecs/es8388_audio_codec.h"
@@ -7,8 +6,6 @@
 #include "display/lvgl_display/lvgl_display.h"
 #include "display/lvgl_display/lvgl_theme.h"
 #include "display/clock_desktop_ui.h"
-#include "display/settings_page_ui.h"
-#include "display/music_player_ui.h"
 #include "application.h"
 #include "config.h"
 #include "led/rgb_lighting_led.h"
@@ -19,12 +16,12 @@
 #include "dah11_sensor.h"
 #include "wt2605c_bluetooth_controller.h"
 #include "power_manager.h"
-#include "esp_video.h"
 #include "chsc6x_esp_platform.h"
 
 
 #include "display/esp_lcd_panel_st7789_fix.h"
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
@@ -36,7 +33,6 @@
 #include <lvgl.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <esp_timer.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -54,15 +50,31 @@ private:
     esp_lcd_touch_handle_t touch_handle_ = nullptr;
     lv_indev_t* touch_indev_ = nullptr;
     Display* display_;
-    AlarmManager* alarm_manager_ = nullptr;
     std::unique_ptr<RgbLightingLed> rgb_led_;
     std::unique_ptr<RgbLedController> rgb_led_mcp_;
-#if defined(CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE)
-    Camera* camera_ = nullptr;
-#endif
     std::unique_ptr<Button> boot_button_;
     std::unique_ptr<PowerManager> power_manager_;
     std::unique_ptr<Wt2605cBluetoothController> bluetooth_controller_;
+    std::unique_ptr<Dah11Sensor> dah11_sensor_;
+
+    void InitializeBoardGpioDefaults() {
+        gpio_config_t io4 = {};
+        io4.pin_bit_mask = (1ULL << BOARD_GPIO4_HIGH_Z_PIN);
+        io4.mode = GPIO_MODE_INPUT;
+        io4.pull_up_en = GPIO_PULLUP_DISABLE;
+        io4.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io4.intr_type = GPIO_INTR_DISABLE;
+        ESP_ERROR_CHECK(gpio_config(&io4));
+
+        gpio_config_t io5 = {};
+        io5.pin_bit_mask = (1ULL << BOARD_GPIO5_OUTPUT_HIGH_PIN);
+        io5.mode = GPIO_MODE_OUTPUT;
+        io5.pull_up_en = GPIO_PULLUP_DISABLE;
+        io5.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io5.intr_type = GPIO_INTR_DISABLE;
+        ESP_ERROR_CHECK(gpio_config(&io5));
+        ESP_ERROR_CHECK(gpio_set_level(BOARD_GPIO5_OUTPUT_HIGH_PIN, 1));
+    }
 
     void InitializeI2c() {
         i2c_master_bus_config_t i2c_bus_cfg = {
@@ -233,73 +245,12 @@ private:
                         static int64_t s_last_log_us = 0;
                         if (now_us - s_last_log_us > 300 * 1000) {
                             s_last_log_us = now_us;
-                            ESP_LOGI(TAG,
+                            /* ESP_LOGI(TAG,
                                      "chsc6x: raw_x=%d raw_y=%d -> lv_x=%d lv_y=%d",
-                                     (int)p.x, (int)p.y, (int)data->point.x, (int)data->point.y);
+                                     (int)p.x, (int)p.y, (int)data->point.x, (int)data->point.y); */
                         }
                     } else {
                         data->state = LV_INDEV_STATE_RELEASED;
-                    }
-
-                    static bool s_prev_pressed = false;
-                    static int32_t s_press_x = 0;
-                    static int32_t s_press_y = 0;
-                    static int64_t s_press_us = 0;
-                    static bool s_swipe_left_triggered = false;
-                    static int64_t s_last_tap_release_us = 0;
-
-                    const bool pressed = (data->state == LV_INDEV_STATE_PRESSED);
-                    auto* lcd_display = dynamic_cast<LcdDisplay*>(Board::GetInstance().GetDisplay());
-                    const bool settings_visible =
-                        lcd_display && lcd_display->GetSettingsPageUI() && lcd_display->GetSettingsPageUI()->IsVisible();
-                    if (pressed && !s_prev_pressed) {
-                        s_prev_pressed = true;
-                        s_press_x = data->point.x;
-                        s_press_y = data->point.y;
-                        s_press_us = now_us;
-                        s_swipe_left_triggered = false;
-                    } else if (!pressed && s_prev_pressed) {
-                        s_prev_pressed = false;
-                        const int64_t dt_us = now_us - s_press_us;
-                        const int32_t dx = data->point.x - s_press_x;
-                        const int32_t dy = data->point.y - s_press_y;
-                        const int32_t adx = dx < 0 ? -dx : dx;
-                        const int32_t ady = dy < 0 ? -dy : dy;
-
-                        const bool is_tap = (dt_us > 0 && dt_us <= 250 * 1000) && (adx <= 20 && ady <= 20);
-                        if (is_tap) {
-                            if (s_last_tap_release_us > 0 && (now_us - s_last_tap_release_us) <= 300 * 1000) {
-                                s_last_tap_release_us = 0;
-                                Application::GetInstance().Schedule([]() {
-                                    auto* lcd = dynamic_cast<LcdDisplay*>(Board::GetInstance().GetDisplay());
-                                    if (lcd && lcd->GetSettingsPageUI() && lcd->GetSettingsPageUI()->IsVisible()) {
-                                        return;
-                                    }
-                                    Application::GetInstance().ToggleChatState();
-                                });
-                            } else {
-                                s_last_tap_release_us = now_us;
-                            }
-                        } else {
-                            s_last_tap_release_us = 0;
-                        }
-                    } else if (pressed && s_prev_pressed && !s_swipe_left_triggered) {
-                        const int32_t dx = data->point.x - s_press_x;
-                        const int32_t dy = data->point.y - s_press_y;
-                        const int32_t ady = dy < 0 ? -dy : dy;
-                        const int32_t dx_phys = TOUCH_MIRROR_X ? -dx : dx;
-
-                        const int32_t swipe_x_thresh = (LV_HOR_RES > 0) ? (LV_HOR_RES / 6) : 60;
-                        const int32_t swipe_y_slop = (LV_VER_RES > 0) ? (LV_VER_RES / 6) : 60;
-                        if (settings_visible) {
-                            if ((dx_phys <= -swipe_x_thresh || dx_phys >= swipe_x_thresh) && ady <= swipe_y_slop) {
-                                s_swipe_left_triggered = true;
-                            }
-                        } else {
-                            if ((dx_phys <= -swipe_x_thresh || dx_phys >= swipe_x_thresh) && ady <= swipe_y_slop) {
-                                s_swipe_left_triggered = true;
-                            }
-                        }
                     }
                 });
             ESP_LOGI(TAG, "LVGL indev touch registered (chsc6x)");
@@ -307,22 +258,12 @@ private:
 
     }
 
-
-    void InitializeAlarmManager() {
-        alarm_manager_ = new AlarmManager();
-        alarm_manager_->SetAlarmCallback([this](const std::string& name, const std::string& format_time) {
-            ESP_LOGI(TAG, "Alarm triggered: %s at %s", name.c_str(), format_time.c_str());
-            auto& app = Application::GetInstance();
-            app.Alert("闹钟", name.c_str(), "bell",Lang::Sounds::OGG_BELL);
-        });
-    }
-
     void InitializeButtons() {
         if (BOOT_BUTTON_GPIO == GPIO_NUM_NC) {
             return;
         }
         boot_button_ = std::make_unique<Button>(BOOT_BUTTON_GPIO, false);
-        boot_button_->OnClick([this]() {
+        boot_button_->OnClick([]() {
             auto& app = Application::GetInstance();
             app.ToggleChatState();
         });
@@ -342,69 +283,23 @@ private:
         ESP_ERROR_CHECK(gpio_set_level(CON_VAL_GPIO, 0));
     }
 
-#ifdef CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
-    void InitializeCamera() {
-        esp_video_init_usb_uvc_config_t usb_uvc_config = {
-            .uvc = {
-                .uvc_dev_num = 1,
-                .task_stack = 4096,
-                .task_priority = 5,
-                .task_affinity = -1,
-            },
-            .usb = {
-                .init_usb_host_lib = true,
-                .task_stack = 4096,
-                .task_priority = 5,
-                .task_affinity = -1,
-            },
-        };
-
-        esp_video_init_config_t video_config = {
-            .usb_uvc = &usb_uvc_config,
-        };
-
-        camera_ = new EspVideo(video_config);
-    }
-#endif
-
-
 public:
     Zhengchen_Qudou() : 
         DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN) {
+        InitializeBoardGpioDefaults();
         InitializeI2c();
         InitializeTouchI2c();
         InitializeSpi();
         InitializeSt7789Display();
         InitializeTouch();
-        InitializeAlarmManager();
         InitializeButtons();
         InitializeConValGpio();
         rgb_led_ = std::make_unique<RgbLightingLed>(RGB_LED_GPIO, RGB_LED_COUNT);
         rgb_led_mcp_ = std::make_unique<RgbLedController>(RGB_LED_GPIO);
         power_manager_ = std::make_unique<PowerManager>(CHARGER_DETECT_PIN);
-        static Dah11Sensor dah11_sensor;
+        dah11_sensor_ = std::make_unique<Dah11Sensor>();
         bluetooth_controller_ = std::make_unique<Wt2605cBluetoothController>();
-        bluetooth_controller_->SetPlaybackUpdateCallback([this](const Wt2605cPlaybackInfo& info) {
-            Application::GetInstance().Schedule([this, info]() {
-                if (!MusicPlayer::IsMusicUIActive() ||
-                    Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-                    return;
-                }
-                auto* lcd = dynamic_cast<LcdDisplay*>(display_);
-                if (lcd == nullptr || lcd->GetMusicPlayerUI() == nullptr) {
-                    return;
-                }
-                auto* ui = lcd->GetMusicPlayerUI();
-                if (!ui->IsVisible()) {
-                    return;
-                }
-                ui->UpdateBluetoothPlaybackState(info.music_name, info.latest_lrc_line, info.cur_time_sec, info.total_time_sec);
-            });
-        });
         GetBacklight()->RestoreBrightness();
-#ifdef CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
-        InitializeCamera();
-#endif
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -441,15 +336,12 @@ public:
         return &backlight;
     }
 
-    virtual AlarmManager* GetAlarmManager() override {
-        return alarm_manager_;
+    bool GetIndoorTemperatureHumidity(float& temp_c, float& humidity_pct) override {
+        if (!dah11_sensor_) {
+            return false;
+        }
+        return dah11_sensor_->GetCachedReading(temp_c, humidity_pct);
     }
-
-#if defined(CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE)
-    virtual Camera* GetCamera() override {
-        return camera_;
-    }
-#endif
 
 };
 

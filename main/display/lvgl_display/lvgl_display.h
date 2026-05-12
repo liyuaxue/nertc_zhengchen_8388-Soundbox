@@ -9,8 +9,8 @@
 #include <esp_log.h>
 #include <esp_pm.h>
 
-#include <string>
 #include <chrono>
+#include <string>
 
 class LvglDisplay : public Display {
 public:
@@ -23,6 +23,7 @@ public:
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image);
     virtual void UpdateStatusBar(bool update_all = false) override;
     virtual void UpdateVolume(int volume) override;
+    void SyncVolumeBarValue(int volume);
     virtual void SetPowerSaveMode(bool on) override;
     virtual bool SnapshotToJpeg(uint8_t*& jpeg_output_data, size_t& jpeg_output_size, int quality = 80);
 
@@ -57,6 +58,14 @@ protected:
 
     std::chrono::system_clock::time_point last_status_update_time_;
     esp_timer_handle_t notification_timer_ = nullptr;
+
+    /// 最近一次 SetStatus 文案（主页时钟条与 AI 顶栏共用数据源）
+    std::string last_set_status_text_;
+
+    void SetStatusLocked(const char* status);
+
+    /** 通知定时器到期（已持有 DisplayLockGuard）；LCD 顶栏可改为单标签恢复文案 */
+    virtual void OnNotificationTimerDismissedLocked();
 
     friend class DisplayLockGuard;
     virtual bool Lock(int timeout_ms = 0) override = 0;

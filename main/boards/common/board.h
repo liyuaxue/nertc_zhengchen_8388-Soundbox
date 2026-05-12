@@ -10,13 +10,11 @@
 
 #include "led/led.h"
 #include "backlight.h"
-#include "camera.h"
 #include "assets.h"
 
 void* create_board();
 class AudioCodec;
 class Display;
-class AlarmManager;
 class Board {
 private:
     Board(const Board&) = delete; // 禁用拷贝构造函数
@@ -43,11 +41,16 @@ public:
     virtual AudioCodec* GetAudioCodec() = 0;
     virtual bool GetTemperature(float& esp32temp);
     virtual Display* GetDisplay();
-    virtual Camera* GetCamera();
     virtual NetworkInterface* GetNetwork() = 0;
     virtual void StartNetwork() = 0;
     virtual const char* GetNetworkStateIcon() = 0;
     virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging);
+    /// 室内温湿度（如板载 DAH11/DHT11）；无传感器或未就绪时返回 false。
+    virtual bool GetIndoorTemperatureHumidity(float& temp_c, float& humidity_pct) {
+        (void)temp_c;
+        (void)humidity_pct;
+        return false;
+    }
     virtual std::string GetSystemInfoJson();
     virtual void SetPowerSaveMode(bool enabled) = 0;
     virtual std::string GetBoardJson() = 0;
@@ -56,8 +59,6 @@ public:
     virtual std::string GetDeviceId();
     virtual void StartBlufiMode(bool blufi);
     virtual void StartBlufiOtaMode(const std::string& upgrade_url, const std::string& upgrade_version, const std::string& md5);
-    
-    virtual AlarmManager* GetAlarmManager() { return nullptr; }
 };
 
 #define DECLARE_BOARD(BOARD_CLASS_NAME) \

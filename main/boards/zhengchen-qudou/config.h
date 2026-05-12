@@ -3,6 +3,10 @@
 
 #include <driver/gpio.h>
 
+/** 上电尽早配置：GPIO5 输出高；GPIO4 高阻（输入、无上下拉） */
+#define BOARD_GPIO5_OUTPUT_HIGH_PIN GPIO_NUM_5
+#define BOARD_GPIO4_HIGH_Z_PIN      GPIO_NUM_4
+
 #define CHARGER_DETECT_PIN         GPIO_NUM_47
 #define BATTERY_LEVEL_ADC_CHANNEL  ADC_CHANNEL_9
 #define BATTERY_REF_ADC_CHANNEL    ADC_CHANNEL_2
@@ -32,17 +36,16 @@
 #define TOUCH_I2C_SPEED_HZ       (400000)
 
 #define TOUCH_SWAP_XY               true
-#define TOUCH_MIRROR_X              true
-#define TOUCH_MIRROR_Y              false
+#define TOUCH_MIRROR_X              false
+#define TOUCH_MIRROR_Y              true
 
-#define TOUCH_RAW_MAX_X             370
-#define TOUCH_RAW_MAX_Y             370
+#define TOUCH_RAW_MAX_X             320
+#define TOUCH_RAW_MAX_Y             480
 
-
-#define TOUCH_CALIB_MIN_X             1
-#define TOUCH_CALIB_MAX_X             236
+#define TOUCH_CALIB_MIN_X             0
+#define TOUCH_CALIB_MAX_X             319
 #define TOUCH_CALIB_MIN_Y             0
-#define TOUCH_CALIB_MAX_Y             300
+#define TOUCH_CALIB_MAX_Y             479
 
 
 #define BOOT_BUTTON_GPIO         GPIO_NUM_11
@@ -54,7 +57,7 @@
 #define DISPLAY_MIRROR_Y true
 #define DISPLAY_SWAP_XY  true
 #define DISPLAY_INVERT_COLOR   true
-#define DISPLAY_RGB_ORDER       LCD_RGB_ELEMENT_ORDER_RGB
+#define DISPLAY_RGB_ORDER       LCD_RGB_ELEMENT_ORDER_BGR
 
 #define DISPLAY_OFFSET_X  0 
 #define DISPLAY_OFFSET_Y  0

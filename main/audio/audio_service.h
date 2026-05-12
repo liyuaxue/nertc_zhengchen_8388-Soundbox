@@ -5,6 +5,7 @@
 #include <deque>
 #include <condition_variable>
 #include <chrono>
+#include <functional>
 #include <mutex>
 
 #include <freertos/FreeRTOS.h>
@@ -111,6 +112,8 @@ public:
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
+    /** 推送 OGG 过程中周期性调用 should_continue；返回 false 时中止入队（用于白噪音立刻停止/切曲）。 */
+    bool PlaySound(const std::string_view& sound, std::function<bool()> should_continue);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void UpdateLastOutputTime();
 #ifdef CONFIG_USE_AUDIO_CODEC_ENCODE_OPUS
@@ -148,6 +151,8 @@ private:
     TaskHandle_t audio_output_task_handle_ = nullptr;
     TaskHandle_t opus_codec_task_handle_ = nullptr;
     TaskHandle_t wake_opus_codec_task_handle_ = nullptr;
+    StackType_t* opus_codec_task_stack_ = nullptr;
+    StaticTask_t* opus_codec_task_static_ = nullptr;
     std::mutex audio_queue_mutex_;
     std::condition_variable audio_queue_cv_;
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_decode_queue_;

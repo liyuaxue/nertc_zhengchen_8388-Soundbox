@@ -8,6 +8,9 @@ public:
     Dah11Sensor();
     ~Dah11Sensor();
 
+    /// 返回最近一次成功读取的温湿度；尚无有效数据时返回 false。
+    bool GetCachedReading(float& temperature_c, float& humidity_percent);
+
 private:
     bool ReadOnce(float& temperature_c, float& humidity_percent);
     void UpdateLoop();

@@ -52,13 +52,13 @@ void TouchTapTask::Run() {
     while (true) {
         esp_lcd_touch_read_data(touch_handle_);
 
-        uint16_t x[1] = {0};
-        uint16_t y[1] = {0};
-        uint16_t strength[1] = {0};
+        esp_lcd_touch_point_data_t points[1];
         uint8_t point_num = 0;
-        const bool touching = esp_lcd_touch_get_coordinates(touch_handle_, x, y, strength, &point_num, 1);
+        const esp_err_t data_err =
+            esp_lcd_touch_get_data(touch_handle_, points, &point_num, 1);
+        const bool touching = (data_err == ESP_OK && point_num > 0);
 
-        if (touching && point_num > 0) {
+        if (touching) {
             if (!pressed) {
                 pressed = true;
                 press_us = esp_timer_get_time();

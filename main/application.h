@@ -10,6 +10,7 @@
 #include <mutex>
 #include <deque>
 #include <memory>
+#include <atomic>
 
 #include "protocol.h"
 #include "ota.h"
@@ -18,6 +19,9 @@
 #include "music_player/music_player.h"
 #include "rgb_lighting.h"
 
+#if defined(CONFIG_ENABLE_SCHEDULE_REMINDER) && CONFIG_ENABLE_SCHEDULE_REMINDER
+struct ScheduleItem;
+#endif
 
 #define MAIN_EVENT_SCHEDULE (1 << 0)
 #define MAIN_EVENT_SEND_AUDIO (1 << 1)
@@ -55,6 +59,7 @@ public:
     void DismissAlert();
     void AbortSpeaking(AbortReason reason);
     void ToggleChatState();
+    void EnterAiSession();
     void StartListening();
     void StopListening();
     void Reboot();
@@ -62,18 +67,29 @@ public:
     bool UpgradeFirmware(Ota& ota, const std::string& url = "");
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
+#ifdef CONFIG_USE_MUSIC_PLAYER
+    /// 返回 false 表示短时间重复请求（防抖），调用方应跳过 ResetDecoder / SendLlmText
+    bool TryBeginNeteaseHotMusicRequest();
+    /** @param nertc_llm_interrupt_mode NERtc nertc_ai_llm_prompt: 1=立即处理 2=当前交互结束后（易在语音场景永远不派发 songSearch）；默认 1 */
+    void RequestNeteaseHotMusicFromUi(int nertc_llm_interrupt_mode = 1, int delay_before_prompt_ms = 0);
+#endif
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
     int GetAgentInterruptMode() const { return agent_interrupt_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+
+    bool IsBackgroundWeatherFetchAllowed() const;
     void Close();
     void SetMicDisabledForNextListening(bool disabled) { mic_disabled_for_next_listening_ = disabled; }
+    bool ActivationNeedsBindingQr() const { return activation_needs_binding_qr_; }
+    const std::string& GetActivationDisplayMessage() const { return activation_display_message_; }
+
+#if defined(CONFIG_ENABLE_SCHEDULE_REMINDER) && CONFIG_ENABLE_SCHEDULE_REMINDER
+    void DismissScheduleReminderPopup();
+#endif
 
 #if CONFIG_CONNECTION_TYPE_NERTC
-    // photo explain
-    void PhotoExplain(const std::string& request, const std::string& pre_answer, bool network_image);
-
     // ai sleep
     void SetAISleep();
 
@@ -90,7 +106,6 @@ private:
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
-    esp_timer_handle_t llm_image_sent_timer_handle_ = nullptr;
     volatile DeviceState device_state_ = kDeviceStateUnknown;
     std::atomic<bool> current_pedding_speaking_{false};
     // TTS 尾音接收窗口截止时间（微秒时间戳，0 表示无尾巴窗口）
@@ -100,6 +115,8 @@ private:
     int agent_interrupt_mode_ = -1; // 0:不打断，1:开始说话打断，2:结束说话打断, 3:打断词打断
     std::string last_error_message_;
     AudioService audio_service_;
+
+    std::atomic<bool> signaling_transport_ready_{false};
 
     bool has_server_time_ = false;
     bool aborted_ = false;
@@ -113,11 +130,28 @@ private:
     bool mic_disabled_for_next_listening_ = false;
     bool boot_rgb_active_ = false;
 
+    bool activation_needs_binding_qr_ = false;
+    std::string activation_display_message_;
+
     void OnWakeWordDetected();
     void CheckNewVersion(Ota& ota);
     void CheckAssetsVersion();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
+
+#if defined(CONFIG_ENABLE_SCHEDULE_REMINDER) && CONFIG_ENABLE_SCHEDULE_REMINDER
+    void InitializeScheduleReminder();
+    void OnScheduleTriggered(const ScheduleItem& item);
+    void StartScheduleReminderAlertSoundLoop();
+    void StopScheduleReminderAlertSoundLoop();
+    static void ScheduleReminderSoundTimerCb(void* arg);
+    void EnsureScheduleReminderSoundTimerCreated();
+    void OnScheduleReminderBellLimitReached();
+    std::atomic<bool> schedule_reminder_sound_stop_{true};
+    std::atomic<int> schedule_reminder_bells_done_{0};
+    std::string schedule_reminder_active_id_;
+    esp_timer_handle_t schedule_reminder_sound_timer_{nullptr};
+#endif
 };
 
 

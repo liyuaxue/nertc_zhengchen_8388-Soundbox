@@ -1,13 +1,14 @@
 #include <string>
 #include <cstring>
+#include <cstdio>
 #include "nertc_protocol.h"
 #include "nertc_external_network.h"
 #include "board.h"
 #include "display.h"
-#include "system_info.h"
 #include <esp_random.h>
 #include <esp_log.h>
 #include <application.h>
+#include "system_info.h"
 
 #if NERTC_ENABLE_CONFIG_FILE
 #include <esp_spiffs.h>
@@ -188,6 +189,7 @@ NeRtcProtocol::NeRtcProtocol() {
     ESP_LOGI(TAG, "Start set nertc sdk handler: Free: %u minimal: %u",
             heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
             heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    SystemInfo::PrintHeapStats("nertc_before_create_engine");
 
     // 创建引擎
     engine_ = nertc_create_engine_with_config(&sdk_config);
@@ -195,6 +197,7 @@ NeRtcProtocol::NeRtcProtocol() {
         ESP_LOGE(TAG, "Failed to create NERtc engine");
         return;
     }
+    SystemInfo::PrintHeapStats("nertc_after_create_engine");
 
     // 第二步：准备初始化引擎的配置
     nertc_sdk_engine_config_t engine_config = {};
@@ -390,6 +393,11 @@ void NeRtcProtocol::CloseAudioChannel() {
     if (!engine_)
         return;
 
+    // Avoid repeated nertc_stop_ai / StopAi when channel never opened or already closed (mode switches spam Close).
+    if (!audio_channel_opened_.load()) {
+        return;
+    }
+
     int free_sram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     int min_free_sram = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
     ESP_LOGI(TAG, "NeRtcProtocol CloseAudioChannel Free internal: %u minimal internal: %u", free_sram, min_free_sram);
@@ -466,33 +474,14 @@ void NeRtcProtocol::SendTTSText(const std::string& text, int interrupt_mode, boo
     nertc_ai_external_tts(engine_, text.c_str(), interrupt_mode, add_context);
 }
 
-void NeRtcProtocol::SendLlmText(const std::string& text) {
+void NeRtcProtocol::SendLlmText(const std::string& text, int interrupt_mode) {
     if (!engine_ || !join_.load())
         return;
 
-    ESP_LOGI(TAG, "SendLlmText:%s", text.c_str());
-    nertc_ai_llm_prompt(engine_, text.c_str(), 1);
-}
-
-void NeRtcProtocol::SendLlmImage(const char* img_url, const int32_t img_len, const int compress_type, const std::string& text, int img_type) {
-    if (!engine_ || !join_.load())
-        return;
-    nertc_sdk_ai_llm_request_t* request = new nertc_sdk_ai_llm_request_t;
-    request->img_url = img_url;
-    request->img_len = img_len;
-    request->img_compress_type = compress_type;
-    request->interrupt_mode = 2;
-    request->text = const_cast<char*>(text.c_str());
-    request->img_type = (nertc_sdk_llm_image_type_e)img_type;
-    nertc_ai_llm_image(engine_, request);
-    delete request;
-
-    cJSON* data = cJSON_CreateObject();
-    cJSON_AddStringToObject(data, "type", "stt");
-    cJSON_AddStringToObject(data, "text", "llm image sent");
-    if (data) {
-        on_incoming_json_(data);
-        cJSON_Delete(data);
+    ESP_LOGI(TAG, "SendLlmText interrupt_mode=%d :%s", interrupt_mode, text.c_str());
+    const int ret = nertc_ai_llm_prompt(engine_, text.c_str(), interrupt_mode);
+    if (ret != 0) {
+        ESP_LOGW(TAG, "nertc_ai_llm_prompt failed: %d", ret);
     }
 }
 
@@ -501,6 +490,11 @@ void NeRtcProtocol::SetAISleep() {
 
     if (!close_timer_) {
         ESP_LOGE(TAG, "SetAISleep: cancel for timer is null");
+        return;
+    }
+
+    if (!audio_channel_opened_.load()) {
+        ESP_LOGI(TAG, "SetAISleep: audio channel not open, skip sleep timer");
         return;
     }
 
@@ -732,6 +726,11 @@ void NeRtcProtocol::OnJoin(const nertc_sdk_callback_context_t* ctx, uint64_t cid
         instance->server_frame_duration_ = recommended_config->recommended_audio_config.frame_duration;
         instance->samples_per_channel_ = recommended_config->recommended_audio_config.samples_per_channel;
         instance->recommended_audio_config_ = recommended_config->recommended_audio_config;
+
+        // 与 MQTT 协议一致：进房成功视为「信令/链路可用」，供 Application 延后次要 HTTP（如天气）
+        if (instance->on_connected_ != nullptr) {
+            instance->on_connected_();
+        }
     }
 
     xEventGroupSetBits(instance->event_group_, JOIN_EVENT);
@@ -811,9 +810,14 @@ void NeRtcProtocol::OnAiData(const nertc_sdk_callback_context_t* ctx, nertc_sdk_
     NeRtcProtocol* instance = static_cast<NeRtcProtocol*>(ctx->user_data);
     if (!instance)
         return;
-    if (!instance->IsAudioChannelOpened()) {
-        ESP_LOGE(TAG, "NERtc OnAiData: audio channel is not opened");
-        return;
+    const bool channel_open = instance->IsAudioChannelOpened();
+    const bool is_mcp = (type_len == 3 && strncmp(type_str, "mcp", 3) == 0);
+    // MCP may arrive before OpenAudioChannel() sets audio_channel_opened_ (callback races START_AI_EVENT wait).
+    if (!channel_open) {
+        if (!(is_mcp && instance->join_.load() && instance->engine_)) {
+            ESP_LOGE(TAG, "NERtc OnAiData: audio channel is not opened");
+            return;
+        }
     }
 
     if (strncmp(type_str, "event", type_len) == 0) {

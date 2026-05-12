@@ -3,7 +3,7 @@
 #include <string>
 #include <thread>
 #include <atomic>
-#include <queue>
+#include <deque>
 #include <mutex>
 #include <condition_variable>
 #include <vector>
@@ -29,6 +29,8 @@ public:
     bool StartStreaming(const std::string& music_url);
     bool StopStreaming();  // 停止流式播放
     bool IsPlaying() const { return is_playing_; }
+    void SetStreamPaused(bool paused);
+    bool IsStreamPaused() const { return stream_paused_.load(std::memory_order_acquire); }
     void Mp3OnlinePlayerInit(mp3_player_output_cb_t output_cb, mp3_player_info_cb_t info_cb, mp3_player_event_cb_t event_cb, void *output_cb_arg);
 private:
     // 私有方法
@@ -43,6 +45,7 @@ private:
 private:
     std::atomic<bool> is_playing_;
     std::atomic<bool> is_downloading_;
+    std::atomic<bool> stream_paused_{false};
     std::thread play_thread_;
     std::thread download_thread_;
     int64_t current_play_time_ms_;  // 当前播放时间(毫秒)
@@ -55,7 +58,7 @@ private:
     music_player_state_t player_state_ = music_player_state_t::MUSIC_PLAYER_STATE_NONE;
     void* user_context_;
     // 音频缓冲区
-    std::queue<AudioChunk> audio_buffer_;
+    std::deque<AudioChunk> audio_buffer_;  // push_front 回收未装进 8KB 解码窗的尾部，避免 trunc 丢字节
     std::mutex buffer_mutex_;
     std::condition_variable buffer_cv_;
     size_t buffer_size_;

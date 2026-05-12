@@ -8,14 +8,36 @@
 #include "application.h"
 #include "board.h"
 #include "led/rgb_lighting_led.h"
+#include "music_rgb_lighting_prefs.h"
 #include "music_player_ui.h"
 #include "display/lcd_display.h"
+#include "display/white_noise_ui.h"
 #include "display/lvgl_display/lvgl_theme.h"
 #include "boards/zhengchen-qudou/wt2605c_bluetooth_controller.h"
 #include <esp_timer.h>
 #include <esp_system.h>
+#include <cstdio>
+
+#include <esp_random.h>
 
 bool MusicPlayer::music_ui_active_ = false;
+
+namespace {
+
+/// +GETSTA:字段1,字段2,字段3 — 字段2==6 为蓝牙音乐正在播放（与 WT2605 实机一致）
+bool ParseGetStaBluetoothPlayingFromLine(const std::string& line, bool& playing_out) {
+    int a = 0;
+    int mid = 0;
+    int c = 0;
+    if (std::sscanf(line.c_str(), "+GETSTA:%d,%d,%d", &a, &mid, &c) != 3) {
+        return false;
+    }
+    playing_out = (mid == 6);
+    return true;
+}
+
+}  // namespace
+static std::atomic<bool> g_white_noise_active{false};
 // 工具：单通道重采样到目标采样率
 static std::vector<int16_t> resample(const std::vector<int16_t>& in,
                                       int inRate, int outRate) {
@@ -138,13 +160,56 @@ static void HideMusicPlayerUI() {
 static void CancelWhiteNoisePlayback() {
     // Increment token so any running task will notice cancellation.
     g_white_noise_play_token.fetch_add(1);
+    g_white_noise_active.store(false, std::memory_order_release);
 }
 
 static void ShutdownBluetoothForOnlineMusic() {
     Wt2605cBluetoothController::ShutdownForMusicPlayback();
 }
 
+void MusicPlayer::StopPlaybackForBluetoothExclusiveMode() {
+    if (!initialed) {
+        return;
+    }
+    CancelWhiteNoisePlayback();
+    if (audio_service_ != nullptr) {
+        audio_service_->ResetDecoder();
+    }
+    mp3_online_player_.StopStreaming();
+    mp3_player_stop();
+    if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+        led->SetPower(false);
+    }
+    is_air_music_playing_ = false;
+    PlayStateCallback(MUSIC_PLAYER_STATE_STOPPED);
+}
+
+void MusicPlayer::StopExclusiveSourcesForWhiteNoise() {
+    if (!initialed) {
+        return;
+    }
+    ShutdownBluetoothForOnlineMusic();
+    mp3_online_player_.StopStreaming();
+    mp3_player_stop();
+    if (audio_service_ != nullptr) {
+        audio_service_->ResetDecoder();
+    }
+    is_air_music_playing_ = false;
+    PlayStateCallback(MUSIC_PLAYER_STATE_STOPPED);
+    if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+        led->SetPower(false);
+    }
+    MusicPlayer::SetMusicUIActive(false);
+    HideMusicPlayerUI();
+}
+
 static std::string NormalizeWhiteNoiseType(const std::string& input) {
+    if (input == "rain") return "rain";
+    if (input == "wind") return "wind";
+    if (input == "waves") return "waves";
+    if (input == "flame") return "flame";
+    if (input == "stream") return "stream";
+    if (input == "insect") return "insect";
     // Accept both English keys and Chinese names.
     if (input.find("雨") != std::string::npos || input.find("rain") != std::string::npos) return "rain";
     if (input.find("风") != std::string::npos || input.find("wind") != std::string::npos) return "wind";
@@ -197,6 +262,19 @@ static bool TryGetEmbeddedWhiteNoiseOgg(const std::string& key, const char*& ptr
     return size > 0;
 }
 
+bool MusicPlayer::CanPlayWhiteNoiseType(const char* type_input) const {
+    if (!initialed || type_input == nullptr) {
+        return false;
+    }
+    const auto key = NormalizeWhiteNoiseType(std::string(type_input));
+    if (key.empty()) {
+        return false;
+    }
+    const char* asset_ptr = nullptr;
+    size_t asset_size = 0;
+    return TryGetEmbeddedWhiteNoiseOgg(key, asset_ptr, asset_size) && asset_ptr != nullptr && asset_size > 0;
+}
+
 MusicPlayer::MusicPlayer(){
     
 }
@@ -212,6 +290,12 @@ void MusicPlayer::PlayStateCallback(music_player_state_t state){
     current_state_ = state;
     ESP_LOGI("MusicPlayer", "Music player state changed: %d", state);
 
+#if defined(CONFIG_USE_MUSIC_PLAYER)
+    if (MusicPlayer::IsMusicUIActive()) {
+        Application::GetInstance().Schedule([]() { MusicPlayerUI::RequestSyncPlayPauseIcon(); });
+    }
+#endif
+
     auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed());
     if (led != nullptr) {
         if (current_state_ == MUSIC_PLAYER_STATE_PLAYING) {
@@ -222,14 +306,28 @@ void MusicPlayer::PlayStateCallback(music_player_state_t state){
                 CycleMusicRgbMode();
             }
         } else if (current_state_ == MUSIC_PLAYER_STATE_STOPPED) {
-            led->SetPower(false);
+            // 蓝牙播放走 WT2605，本地解码器常为 STOPPED；勿在此时关灯，否则蓝牙音乐 RGB 会被立刻关掉。
+            bool suppress_led_off = false;
+            if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+                if (auto* bt = Wt2605cBluetoothController::Instance()) {
+                    Wt2605cPlaybackInfo inf{};
+                    if (bt->GetNowPlaying(inf)) {
+                        bool bt_playing = false;
+                        if (ParseGetStaBluetoothPlayingFromLine(inf.status_raw, bt_playing) && bt_playing) {
+                            suppress_led_off = true;
+                        }
+                    }
+                }
+            }
+            if (!suppress_led_off) {
+                led->SetPower(false);
+            }
         }
     }
 
     if(current_state_ == MUSIC_PLAYER_STATE_FINISHED || current_state_ == MUSIC_PLAYER_STATE_ERROR){
         bool continued = false;
-        if(!CurrentPlayingLastMusic() && is_air_music_playing_){
-            // 在线音乐且不是最后一首，继续播放下一首，不关闭 UI
+        if (!CurrentPlayingLastMusic() && is_air_music_playing_ && MusicPlayer::IsMusicUIActive()) {
             continued = PlayNextAirMusic();
         }
 
@@ -252,6 +350,31 @@ void MusicPlayer::PlayStateCallback(music_player_state_t state){
             });
         }
     }
+}
+
+bool MusicPlayer::IsTransportShowsPauseIconForUi() {
+    if (!initialed) {
+        return false;
+    }
+    if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+        auto* bt = Wt2605cBluetoothController::Instance();
+        if (bt == nullptr) {
+            return false;
+        }
+        Wt2605cPlaybackInfo info;
+        if (!bt->GetNowPlaying(info)) {
+            return false;
+        }
+        bool bt_playing = false;
+        if (!ParseGetStaBluetoothPlayingFromLine(info.status_raw, bt_playing)) {
+            return false;
+        }
+        return bt_playing;
+    }
+    if (is_air_music_playing_) {
+        return mp3_online_player_.IsPlaying() && !mp3_online_player_.IsStreamPaused();
+    }
+    return mp3_player_is_playing() && !mp3_player_is_paused();
 }
 
 int MusicPlayer::DataCallback(uint8_t *data, int data_size){
@@ -317,7 +440,7 @@ static void UpdateMusicPlayerUI(const MusicInfo& info) {
     MusicPlayer::SetMusicUIActive(true);
 }
 
-void MusicPlayer::InterruptPlay() {
+void MusicPlayer::InterruptPlay(bool turn_led_off) {
     if (!initialed) {
         return;
     }
@@ -327,8 +450,10 @@ void MusicPlayer::InterruptPlay() {
         audio_service_->ResetDecoder();
     }
     StopAirPlay();
-    if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
-        led->SetPower(false);
+    if (turn_led_off) {
+        if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+            led->SetPower(false);
+        }
     }
     if (current_state_ == music_player_state_t::MUSIC_PLAYER_STATE_PLAYING) {
         ESP_LOGI("MusicPlayer", "InterruptPlay: stopping current music playback");
@@ -339,6 +464,169 @@ void MusicPlayer::InterruptPlay() {
     HideMusicPlayerUI();
 }
 
+bool MusicPlayer::IsWhiteNoiseActive() {
+    return g_white_noise_active.load(std::memory_order_acquire);
+}
+
+void MusicPlayer::StopWhiteNoise(bool application_close) {
+    if (!initialed) {
+        return;
+    }
+    CancelWhiteNoisePlayback();
+    if (audio_service_ != nullptr) {
+        audio_service_->ResetDecoder();
+    }
+    MusicPlayer::SetMusicUIActive(false);
+    if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+        led->SetPower(false);
+    }
+    HideMusicPlayerUI();
+    if (application_close) {
+        Application::GetInstance().Close();
+    }
+}
+
+/// 与灯光页「助眠」预设一致（见 light_control_ui kPresets[3]）：仅静态助眠色或呼吸灯。
+static void CycleWhiteNoiseRgbMode() {
+    auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed());
+    if (!led) {
+        return;
+    }
+    constexpr uint8_t kSleepR = 28;
+    constexpr uint8_t kSleepG = 30;
+    constexpr uint8_t kSleepB = 42;
+    constexpr uint8_t kSleepBrightnessPct = 18;
+    led->SetPower(true);
+    led->SetBrightnessPercent(kSleepBrightnessPct);
+    if ((esp_random() & 1u) != 0) {
+        led->SetPrimaryColor(kSleepR, kSleepG, kSleepB);
+        led->SetMode(RGB_LIGHTING_MODE_BREATHE);
+    } else {
+        led->SetSolidColor(kSleepR, kSleepG, kSleepB);
+    }
+}
+
+bool MusicPlayer::PlayWhiteNoiseByKey(const char* type_input, int duration_minutes) {
+    if (!initialed || audio_service_ == nullptr || type_input == nullptr) {
+        return false;
+    }
+    if (duration_minutes < 1) {
+        duration_minutes = 1;
+    }
+    if (duration_minutes > 120) {
+        duration_minutes = 120;
+    }
+
+    const auto key = NormalizeWhiteNoiseType(std::string(type_input));
+    if (key.empty()) {
+        return false;
+    }
+
+    const char* asset_ptr = nullptr;
+    size_t asset_size = 0;
+    if (!TryGetEmbeddedWhiteNoiseOgg(key, asset_ptr, asset_size) || asset_ptr == nullptr || asset_size == 0) {
+        return false;
+    }
+
+    CancelWhiteNoisePlayback();
+    StopExclusiveSourcesForWhiteNoise();
+
+    const uint32_t token = g_white_noise_play_token.load();
+
+    struct WhiteNoiseTaskParams {
+        MusicPlayer* player = nullptr;
+        const char* data = nullptr;
+        size_t size = 0;
+        uint32_t token = 0;
+        int duration_minutes = 10;
+    };
+
+    auto* params = new WhiteNoiseTaskParams();
+    params->player = this;
+    params->data = asset_ptr;
+    params->size = asset_size;
+    params->token = token;
+    params->duration_minutes = duration_minutes;
+
+    /* 须在 xTaskCreate 之前置位：语音 MCP 随后会 Close()→离开 AiSession→DismissAllLauncherOverlays；
+     * 若仅在任务内异步置位，会与 Close 竞态导致白噪音页被 Hide、无声。 */
+    g_white_noise_active.store(true, std::memory_order_release);
+
+    const BaseType_t task_ok = xTaskCreate(
+        [](void* arg) {
+            auto* p = static_cast<WhiteNoiseTaskParams*>(arg);
+            if (p == nullptr || p->player == nullptr || p->player->audio_service_ == nullptr) {
+                delete p;
+                vTaskDelete(nullptr);
+                return;
+            }
+            if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+                CycleWhiteNoiseRgbMode();
+            }
+
+            const int64_t end_us =
+                esp_timer_get_time() + static_cast<int64_t>(p->duration_minutes) * 60 * 1000000;
+
+            p->player->audio_service_->ResetDecoder();
+
+            while (p->token == g_white_noise_play_token.load()) {
+                const int64_t now_us = esp_timer_get_time();
+                if (now_us >= end_us) {
+                    break;
+                }
+
+                auto token_matches = [tok = p->token]() {
+                    return tok == g_white_noise_play_token.load();
+                };
+
+                if (!p->player->audio_service_->PlaySound(std::string_view(p->data, p->size), token_matches)) {
+                    p->player->audio_service_->ResetDecoder();
+                    break;
+                }
+
+                /* 短超时轮询，便于 Stop/切曲 后 ResetDecoder 尽快排空队列；不要用剩余会话分钟当作单次 wait 上限 */
+                while (token_matches()) {
+                    if (esp_timer_get_time() >= end_us) {
+                        break;
+                    }
+                    if (p->player->audio_service_->WaitForPlayCompletion(50)) {
+                        break;
+                    }
+                }
+
+                if (esp_timer_get_time() >= end_us) {
+                    break;
+                }
+            }
+
+            /* 自然播完：token 仍匹配；Stop/切会话已在 CancelWhiteNoisePlayback 里清 active */
+            if (p->token == g_white_noise_play_token.load()) {
+                p->player->audio_service_->ResetDecoder();
+                MusicPlayer::SetMusicUIActive(false);
+                if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+                    led->SetPower(false);
+                }
+                HideMusicPlayerUI();
+                g_white_noise_active.store(false, std::memory_order_release);
+            }
+            delete p;
+            vTaskDelete(nullptr);
+        },
+        "white_noise",
+        4096,
+        params,
+        4,
+        nullptr);
+
+    if (task_ok != pdPASS) {
+        g_white_noise_active.store(false, std::memory_order_release);
+        delete params;
+        return false;
+    }
+
+    return true;
+}
+
 void MusicPlayer::OnAudioLevel(uint8_t level_0_255) {
     auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed());
     if (led == nullptr) return;
@@ -346,11 +634,42 @@ void MusicPlayer::OnAudioLevel(uint8_t level_0_255) {
 
     auto mode = led->GetMode();
     // Only a few modes are driven by ctx->level in rgb_lighting.c
-    if (mode == RGB_LIGHTING_MODE_VU_METER ||
-        mode == RGB_LIGHTING_MODE_BEAT_PULSE ||
+    if (mode == RGB_LIGHTING_MODE_BEAT_PULSE ||
         mode == RGB_LIGHTING_MODE_CONFETTI) {
         led->SetLevel(level_0_255);
     }
+}
+
+void MusicPlayer::PumpBluetoothReactiveRgbLevels() {
+#if !defined(CONFIG_BOARD_TYPE_ZHENGCHEN_QUDOU)
+    return;
+#else
+    if (!Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+        return;
+    }
+    auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed());
+    if (led == nullptr || !led->GetPower()) {
+        return;
+    }
+    const rgb_lighting_mode_t mode = led->GetMode();
+    if (mode != RGB_LIGHTING_MODE_BEAT_PULSE && mode != RGB_LIGHTING_MODE_CONFETTI) {
+        return;
+    }
+    const int64_t t_us = esp_timer_get_time();
+    const uint32_t ms = static_cast<uint32_t>(t_us / 1000u);
+    // Triangle ~1.4 s: visible bar motion without real PCM (BT audio bypasses ESP).
+    const uint32_t period_ms = 700u;
+    const uint32_t span = period_ms * 2u;
+    uint32_t phase = ms % span;
+    uint8_t level;
+    if (phase < period_ms) {
+        level = static_cast<uint8_t>((phase * 255u) / period_ms);
+    } else {
+        phase -= period_ms;
+        level = static_cast<uint8_t>(255u - (phase * 255u) / period_ms);
+    }
+    OnAudioLevel(level);
+#endif
 }
 
 
@@ -450,137 +769,40 @@ int MusicPlayer::Initialize(AudioCodec* codec, AudioService* audio_service, std:
     McpServer::GetInstance().AddTool("self.music_player.play_white_noise",
         "播放白噪音（雨声/风声/海浪声/火苗声/溪流声/虫鸣声）。\n"
         "当用户要求播放类似“雨声/风声/海浪声/火苗声/溪流声/虫鸣声”的白噪音时调用。\n"
-        "duration_minutes 用于控制播放时长，默认 10 分钟。",
+        "duration_minutes 用于控制播放时长，默认 10 分钟，最大 60 分钟。",
         PropertyList({
             Property("type", kPropertyTypeString, std::string("rain")),
-            Property("duration_minutes", kPropertyTypeInteger, 10, 1, 120),
+            Property("duration_minutes", kPropertyTypeInteger,  10, 1, 60),
         }),
         [this](const PropertyList& properties) -> ReturnValue {
             try {
                 if (audio_service_ == nullptr) {
                     return R"({"operator":"fail","message":"Audio service not initialized"})";
                 }
-
                 const auto input_type = properties["type"].value<std::string>();
                 const auto duration_minutes = properties["duration_minutes"].value<int>();
-
-                const auto key = NormalizeWhiteNoiseType(input_type);
-                if (key.empty()) {
-                    return R"({"operator":"fail","message":"Invalid white noise type"})";
+                if (!this->CanPlayWhiteNoiseType(input_type.c_str())) {
+                    return R"({"operator":"fail","message":"Invalid white noise type or asset missing"})";
                 }
-
-                const char* asset_ptr = nullptr;
-                size_t asset_size = 0;
-                if (!TryGetEmbeddedWhiteNoiseOgg(key, asset_ptr, asset_size) || asset_ptr == nullptr || asset_size == 0) {
-                    return R"({"operator":"fail","message":"White noise ogg not embedded into firmware"})";
+                int mins = duration_minutes;
+                if (mins < 1) {
+                    mins = 1;
                 }
-
-                // Stop any current music playback and cancel previous noise.
-                this->InterruptPlay();
-
-                // Token is already bumped in InterruptPlay().
-                const uint32_t token = g_white_noise_play_token.load();
-
-                // Play success: show player UI and switch to idle (like online music).
-                MusicInfo info;
-                if (key == "rain") info.name = "雨声";
-                else if (key == "wind") info.name = "风声";
-                else if (key == "waves") info.name = "海浪声";
-                else if (key == "flame") info.name = "火苗声";
-                else if (key == "stream") info.name = "溪流声";
-                else if (key == "insect") info.name = "虫鸣声";
-                else info.name = "白噪音";
-                UpdateMusicPlayerUI(info);
-                Application::GetInstance().Schedule([]() {
-                    auto* display = Board::GetInstance().GetDisplay();
-                    auto* lcd_display = dynamic_cast<LcdDisplay*>(display);
-                    if (lcd_display == nullptr) {
-                        return;
+                if (mins > 120) {
+                    mins = 60;
+                }
+                const std::string type_copy = input_type;
+                Application::GetInstance().Schedule([this, type_copy, mins]() {
+                    auto* lcd = dynamic_cast<LcdDisplay*>(Board::GetInstance().GetDisplay());
+                    if (lcd != nullptr && lcd->GetWhiteNoiseUI() != nullptr) {
+                        auto* wn = lcd->GetWhiteNoiseUI();
+                        wn->Show();
+                        wn->ApplyExternalSession(type_copy.c_str(), mins);
                     }
-                    auto* music_ui = lcd_display->GetMusicPlayerUI();
-                    if (music_ui != nullptr) {
-                        music_ui->SetStatusText("白噪音模式");
+                    if (this->PlayWhiteNoiseByKey(type_copy.c_str(), mins)) {
+                        Application::GetInstance().Close();
                     }
                 });
-
-                if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
-                    led->SetPower(true);
-                    CycleMusicRgbMode();
-                }
-
-                Application::GetInstance().Close();
-
-                struct WhiteNoiseTaskParams {
-                    MusicPlayer* player = nullptr;
-                    const char* data = nullptr;
-                    size_t size = 0;
-                    uint32_t token = 0;
-                    int duration_minutes = 10;
-                };
-
-                auto* params = new WhiteNoiseTaskParams();
-                params->player = this;
-                params->data = asset_ptr;
-                params->size = asset_size;
-                params->token = token;
-                params->duration_minutes = duration_minutes;
-
-                xTaskCreate(
-                    [](void* arg) {
-                        auto* p = static_cast<WhiteNoiseTaskParams*>(arg);
-                        if (p == nullptr || p->player == nullptr || p->player->audio_service_ == nullptr) {
-                            delete p;
-                            vTaskDelete(nullptr);
-                            return;
-                        }
-
-                        const int64_t end_us = esp_timer_get_time() +
-                            static_cast<int64_t>(p->duration_minutes) * 60 * 1000000;
-
-                        // Clear any previous queued opus packets before starting.
-                        p->player->audio_service_->ResetDecoder();
-
-                        while (p->token == g_white_noise_play_token.load()) {
-                            const int64_t now_us = esp_timer_get_time();
-                            if (now_us >= end_us) {
-                                break;
-                            }
-
-                            const int64_t remaining_us = end_us - now_us;
-                            int timeout_ms = static_cast<int>(remaining_us / 1000);
-                            if (timeout_ms < 1) timeout_ms = 1;
-
-                            p->player->audio_service_->PlaySound(
-                                std::string_view(p->data, p->size));
-                            // Wait until playback queue drains or duration expires.
-                            (void)p->player->audio_service_->WaitForPlayCompletion(timeout_ms);
-
-                            // If duration is over, we stop immediately.
-                            if (esp_timer_get_time() >= end_us) {
-                                break;
-                            }
-                        }
-
-                        // Only stop if this task is still the latest one.
-                        if (p->token == g_white_noise_play_token.load()) {
-                            p->player->audio_service_->ResetDecoder();
-                            MusicPlayer::SetMusicUIActive(false);
-                            if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
-                                led->SetPower(false);
-                            }
-                            HideMusicPlayerUI();
-                            Application::GetInstance().Close();
-                        }
-                        delete p;
-                        vTaskDelete(nullptr);
-                    },
-                    "white_noise",
-                    4096,
-                    params,
-                    4,
-                    nullptr
-                );
-
                 return R"({"operator":"success","message":"White noise playing"})";
             } catch (...) {
                 return R"({"operator":"fail","message":"Failed to start white noise"})";
@@ -591,16 +813,7 @@ int MusicPlayer::Initialize(AudioCodec* codec, AudioService* audio_service, std:
         "Stop playing white noise.",
         PropertyList(),
         [this](const PropertyList& properties) -> ReturnValue {
-            CancelWhiteNoisePlayback();
-            if (audio_service_ != nullptr) {
-                audio_service_->ResetDecoder();
-            }
-            MusicPlayer::SetMusicUIActive(false);
-            if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
-                led->SetPower(false);
-            }
-            HideMusicPlayerUI();
-            Application::GetInstance().Close();
+            this->StopWhiteNoise(false);
             return R"({"operator":"success","message":"White noise stopped"})";
         });
 
@@ -650,6 +863,7 @@ int MusicPlayer::Initialize(AudioCodec* codec, AudioService* audio_service, std:
             }
             return R"({"operator":"fail","message":"Playing previous music"})";
         });
+
     return 0;
 }
 
@@ -657,26 +871,8 @@ static void CycleMusicRgbMode() {
     auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed());
     if (!led) return;
 
-    static const rgb_lighting_mode_t modes[] = {
-        RGB_LIGHTING_MODE_COMET_COLUMNS,
-        RGB_LIGHTING_MODE_PUSH_STRIPES_UP,
-        RGB_LIGHTING_MODE_RAINBOW_FLOW,
-        RGB_LIGHTING_MODE_THEATER_CHASE,
-        RGB_LIGHTING_MODE_BREATHE,
-        RGB_LIGHTING_MODE_SPARKLE,
-        RGB_LIGHTING_MODE_BOUNCE,
-        RGB_LIGHTING_MODE_FIRE,
-        RGB_LIGHTING_MODE_COMET_RAINBOW,
-        RGB_LIGHTING_MODE_VU_METER,
-        RGB_LIGHTING_MODE_LARSON,
-        RGB_LIGHTING_MODE_CONFETTI,
-        RGB_LIGHTING_MODE_BEAT_PULSE,
-    };
-    const size_t count = sizeof(modes) / sizeof(modes[0]);
     led->SetPower(true);
-    // Randomize RGB mode per playback start.
-    const size_t idx = static_cast<size_t>(esp_random()) % count;
-    led->SetMode(modes[idx]);
+    led->SetMode(MusicRgbLightingPrefs::PickMusicPlaybackMode());
 }
 
 bool MusicPlayer::PlayAirMusicByIndex(int index){
@@ -739,6 +935,10 @@ void MusicPlayer::Play(const char* mp3_path){
     if(!initialed){
         return;
     }
+    // 网易云/本地播放与蓝牙音乐互斥：先关掉 WT2605 蓝牙会话
+    if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+        ShutdownBluetoothForOnlineMusic();
+    }
     ESP_LOGI("MusicPlayer", "Playing music: %s", mp3_path);
     //这里判断MP3_path 是不是以http开头或者https开头，如果是则认为是在线音乐，否则认为是本地音乐
     is_air_music_playing_ = (strncmp(mp3_path, "http://", 7) == 0 || strncmp(mp3_path, "https://", 8) == 0);
@@ -777,4 +977,278 @@ void MusicPlayer::UpdateAirMusicListAndPlay(const std::vector<MusicInfo>& music_
         }
     }
     music_list_manager_.CacheAirMusicList(music_list);
+}
+
+void MusicPlayer::UiOnSourcePickerChoseBluetoothPath() {
+    StopPlaybackForBluetoothExclusiveMode();
+}
+
+void MusicPlayer::UiOnSourcePickerChoseNeteasePath() {
+    if (!initialed) {
+        return;
+    }
+    ShutdownBluetoothForOnlineMusic();
+    CancelWhiteNoisePlayback();
+    if (audio_service_ != nullptr) {
+        audio_service_->ResetDecoder();
+    }
+    mp3_online_player_.StopStreaming();
+    mp3_player_stop();
+    if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+        led->SetPower(false);
+    }
+    is_air_music_playing_ = true;
+    PlayStateCallback(MUSIC_PLAYER_STATE_STOPPED);
+}
+
+bool MusicPlayer::ShouldShowMusicSourcePicker() {
+    if (!initialed) {
+        return false;
+    }
+    if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+        return false;
+    }
+#if defined(CONFIG_BOARD_TYPE_ZHENGCHEN_QUDOU)
+    if (Wt2605cBluetoothController::Instance() != nullptr &&
+        Wt2605cBluetoothController::Instance()->IsBluetoothLinkUpCached()) {
+        return false;
+    }
+#endif
+    if (g_white_noise_active.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(call_back_mutex_);
+    if (is_air_music_playing_) {
+        if (mp3_online_player_.IsPlaying()) {
+            return false;
+        }
+        if (mp3_online_player_.IsStreamPaused()) {
+            return false;
+        }
+        return true;
+    }
+    if (current_state_ == MUSIC_PLAYER_STATE_PLAYING || current_state_ == MUSIC_PLAYER_STATE_PAUSED) {
+        return false;
+    }
+    return true;
+}
+
+void MusicPlayer::UiPreviousTrack() {
+    Application::GetInstance().Schedule([this]() {
+        if (!initialed) {
+            return;
+        }
+        if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+            auto* bt = Wt2605cBluetoothController::Instance();
+            if (bt != nullptr) {
+                // UI keys: transport only (MCP self.bluetooth_audio.prev_track still uses EnsureStandbyMode).
+                (void)bt->PrevTrack();
+            }
+            return;
+        }
+        // Netease/local air list: UI keys do not Application::Close (MCP next_music/previous_music still Close on success).
+        CancelWhiteNoisePlayback();
+        if (audio_service_ != nullptr) {
+            audio_service_->ResetDecoder();
+        }
+        if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+            led->SetPower(false);
+        }
+        (void)PlayPreviousAirMusic();
+    });
+}
+
+void MusicPlayer::UiNextTrack() {
+    Application::GetInstance().Schedule([this]() {
+        if (!initialed) {
+            return;
+        }
+        if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+            auto* bt = Wt2605cBluetoothController::Instance();
+            if (bt != nullptr) {
+                (void)bt->NextTrack();
+            }
+            return;
+        }
+        // See UiPreviousTrack: UI vs MCP netease/close behavior.
+        CancelWhiteNoisePlayback();
+        if (audio_service_ != nullptr) {
+            audio_service_->ResetDecoder();
+        }
+        if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+            led->SetPower(false);
+        }
+        (void)PlayNextAirMusic();
+    });
+}
+
+void MusicPlayer::UiTogglePlayPause() {
+    Application::GetInstance().Schedule([this]() {
+        if (!initialed) {
+            return;
+        }
+        if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+            auto* bt = Wt2605cBluetoothController::Instance();
+            if (bt != nullptr) {
+                (void)bt->ToggleBluetoothPauseResumeForUi();
+            }
+            MusicPlayerUI::RequestSyncPlayPauseIcon();
+            return;
+        }
+        if (is_air_music_playing_) {
+            if (mp3_online_player_.IsStreamPaused()) {
+                mp3_online_player_.SetStreamPaused(false);
+                PlayStateCallback(MUSIC_PLAYER_STATE_PLAYING);
+            } else if (mp3_online_player_.IsPlaying()) {
+                mp3_online_player_.SetStreamPaused(true);
+                PlayStateCallback(MUSIC_PLAYER_STATE_PAUSED);
+            } else {
+                music_player_state_t st = MUSIC_PLAYER_STATE_NONE;
+                {
+                    std::lock_guard<std::mutex> lock(call_back_mutex_);
+                    st = current_state_;
+                }
+                const bool air_busy = is_air_music_playing_ &&
+                    (mp3_online_player_.IsPlaying() || mp3_online_player_.IsStreamPaused() ||
+                     st == MUSIC_PLAYER_STATE_PLAYING || st == MUSIC_PLAYER_STATE_PAUSED);
+                if (!air_busy) {
+                    if (!Application::GetInstance().TryBeginNeteaseHotMusicRequest()) {
+                        MusicPlayerUI::RequestSyncPlayPauseIcon();
+                        return;
+                    }
+                    CancelWhiteNoisePlayback();
+                    if (audio_service_ != nullptr) {
+                        audio_service_->ResetDecoder();
+                    }
+                    if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+                        led->SetPower(false);
+                    }
+                    Application::GetInstance().RequestNeteaseHotMusicFromUi();
+                }
+            }
+            MusicPlayerUI::RequestSyncPlayPauseIcon();
+            return;
+        }
+        if (mp3_player_is_paused()) {
+            mp3_player_resume();
+        } else if (mp3_player_is_playing()) {
+            mp3_player_pause();
+        }
+        MusicPlayerUI::RequestSyncPlayPauseIcon();
+    });
+}
+
+void MusicPlayer::UiPlay() {
+    Application::GetInstance().Schedule([this]() {
+        if (!initialed) {
+            return;
+        }
+        if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+            auto* bt = Wt2605cBluetoothController::Instance();
+            if (bt != nullptr) {
+                (void)bt->BluetoothResumePlaybackForUi();
+            }
+            return;
+        }
+        music_player_state_t st = MUSIC_PLAYER_STATE_NONE;
+        {
+            std::lock_guard<std::mutex> lock(call_back_mutex_);
+            st = current_state_;
+        }
+        const bool air_busy = is_air_music_playing_ &&
+            (mp3_online_player_.IsPlaying() || mp3_online_player_.IsStreamPaused() ||
+             st == MUSIC_PLAYER_STATE_PLAYING || st == MUSIC_PLAYER_STATE_PAUSED);
+        const bool local_busy =
+            !is_air_music_playing_ && (mp3_player_is_playing() || mp3_player_is_paused());
+        if (!air_busy && !local_busy) {
+            if (!Application::GetInstance().TryBeginNeteaseHotMusicRequest()) {
+                return;
+            }
+            CancelWhiteNoisePlayback();
+            if (audio_service_ != nullptr) {
+                audio_service_->ResetDecoder();
+            }
+            if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+                led->SetPower(false);
+            }
+            Application::GetInstance().RequestNeteaseHotMusicFromUi();
+            return;
+        }
+        if (is_air_music_playing_) {
+            if (mp3_online_player_.IsStreamPaused()) {
+                mp3_online_player_.SetStreamPaused(false);
+                PlayStateCallback(MUSIC_PLAYER_STATE_PLAYING);
+            }
+            return;
+        }
+        if (mp3_player_is_paused()) {
+            mp3_player_resume();
+        }
+    });
+}
+
+void MusicPlayer::UiPause() {
+    Application::GetInstance().Schedule([this]() {
+        if (!initialed) {
+            return;
+        }
+        if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+            auto* bt = Wt2605cBluetoothController::Instance();
+            if (bt != nullptr) {
+                (void)bt->BluetoothPausePlaybackForUi();
+            }
+            return;
+        }
+        if (is_air_music_playing_) {
+            if (mp3_online_player_.IsPlaying()) {
+                mp3_online_player_.SetStreamPaused(true);
+                PlayStateCallback(MUSIC_PLAYER_STATE_PAUSED);
+            }
+            return;
+        }
+        if (mp3_player_is_playing()) {
+            mp3_player_pause();
+        }
+    });
+}
+
+void MusicPlayer::PauseOnlineMusicWhenLeavingUi() {
+    if (!initialed) {
+        return;
+    }
+    if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+        return;
+    }
+    if (is_air_music_playing_) {
+        if (mp3_online_player_.IsPlaying()) {
+            mp3_online_player_.SetStreamPaused(true);
+            PlayStateCallback(MUSIC_PLAYER_STATE_PAUSED);
+        }
+        return;
+    }
+    if (mp3_player_is_playing()) {
+        mp3_player_pause();
+    }
+}
+
+void MusicPlayer::UiRequestPlayNeteaseHot() {
+    Application::GetInstance().Schedule([this]() {
+        if (!initialed) {
+            return;
+        }
+        if (!Application::GetInstance().TryBeginNeteaseHotMusicRequest()) {
+            return;
+        }
+        if (Wt2605cBluetoothController::IsBluetoothSessionActive()) {
+            ShutdownBluetoothForOnlineMusic();
+        }
+        CancelWhiteNoisePlayback();
+        if (audio_service_ != nullptr) {
+            audio_service_->ResetDecoder();
+        }
+        if (auto* led = dynamic_cast<RgbLightingLed*>(Board::GetInstance().GetLed())) {
+            led->SetPower(false);
+        }
+        Application::GetInstance().RequestNeteaseHotMusicFromUi();
+    });
 }

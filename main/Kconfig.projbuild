@@ -8,7 +8,7 @@ config OTA_URL
 
 choice
     prompt "FLASH_NONE_ASSETS"
-    default FLASH_CUSTOM_ASSETS
+    default FLASH_NONE_ASSETS
     help
         Select the assets to flash.
 
@@ -163,7 +163,7 @@ endif
 
 choice WAKE_WORD_TYPE
     prompt "Wake Word Implementation Type"
-    default USE_AFE_WAKE_WORD if (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4) && SPIRAM
+    default USE_CUSTOM_WAKE_WORD if (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4) && SPIRAM
     default USE_CUSTOM_WAKE_WORD
     help
         Choose the type of wake word implementation to use
@@ -236,7 +236,7 @@ config USE_AUDIO_PROCESSOR
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
-    default y
+    default n
         depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ZHENGCHEN_QUDOU)
     help
         To work properly, device-side AEC requires a clean output reference path from the speaker signal and physical acoustic isolation between the microphone and speaker.
@@ -280,7 +280,7 @@ menu "Camera Configuration"
     
     config XIAOZHI_CAMERA_ALLOW_JPEG_INPUT
         bool "Allow JPEG Input"
-        default y
+        default n
         help
             Allow JPEG Input format for the camera.
 
@@ -290,7 +290,7 @@ menu "Camera Configuration"
 
     config XIAOZHI_ENABLE_HARDWARE_JPEG_ENCODER
         bool "Enable Hardware JPEG Encoder"
-        default y
+        default n
         depends on SOC_JPEG_ENCODE_SUPPORTED
         help
             Use hardware JPEG encoder on ESP32-P4 to encode image to JPEG.
@@ -350,5 +350,7 @@ menu "Camera Configuration"
         endchoice
     endif
 endmenu
+
+rsource "features/schedule_reminder/Kconfig"
 
 endmenu

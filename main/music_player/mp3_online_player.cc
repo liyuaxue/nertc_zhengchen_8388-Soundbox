@@ -203,6 +203,7 @@ bool Mp3OnlinePlayer::StartStreaming(const std::string &music_url)
     download_thread_ = std::thread(&Mp3OnlinePlayer::DownloadAudioStream, this, music_url);
 
     // 开始播放线程（会等待缓冲区有足够数据）
+    stream_paused_.store(false, std::memory_order_release);
     is_playing_ = true;
     play_thread_ = std::thread(&Mp3OnlinePlayer::PlayAudioStream, this);
 
@@ -227,6 +228,7 @@ bool Mp3OnlinePlayer::StopStreaming()
     // 停止下载和播放标志
     is_downloading_ = false;
     is_playing_ = false;
+    stream_paused_.store(false, std::memory_order_release);
 
     // 通知所有等待的线程
     {
@@ -411,7 +413,7 @@ void Mp3OnlinePlayer::DownloadAudioStream(const std::string &music_url)
 
             if (is_downloading_)
             {
-                audio_buffer_.push(AudioChunk(chunk_data, bytes_read));
+                audio_buffer_.push_back(AudioChunk(chunk_data, bytes_read));
                 buffer_size_ += bytes_read;
                 total_downloaded += bytes_read;
 
@@ -518,7 +520,7 @@ void Mp3OnlinePlayer::PlayAudioStream()
                 }
 
                 chunk = audio_buffer_.front();
-                audio_buffer_.pop();
+                audio_buffer_.pop_front();
                 buffer_size_ -= chunk.size;
 
                 // 通知下载线程缓冲区有空间
@@ -543,6 +545,30 @@ void Mp3OnlinePlayer::PlayAudioStream()
                 bytes_left += copy_size;
                 read_ptr = mp3_input_buffer;
 
+                // 必须把未装进 8192 字节的尾部还给队列；否则丢字节会直接 MP3Decode 失败 (-1)，听感卡顿
+                size_t remainder = chunk.size - copy_size;
+                if (remainder > 0)
+                {
+                    uint8_t *rem = (uint8_t *)heap_caps_malloc(remainder, MALLOC_CAP_SPIRAM);
+                    if (rem)
+                    {
+                        memcpy(rem, chunk.data + copy_size, remainder);
+                        {
+                            std::lock_guard<std::mutex> reclaim_lock(buffer_mutex_);
+                            audio_buffer_.push_front(AudioChunk(rem, remainder));
+                            buffer_size_ += remainder;
+                        }
+                        buffer_cv_.notify_one();
+                    }
+                    else
+                    {
+                        ESP_LOGE(TAG, "OOM: lost %u stream bytes after partial refill", (unsigned)remainder);
+                    }
+                }
+
+                // 释放chunk内存
+                heap_caps_free(chunk.data);
+
                 // 检查并跳过ID3标签（仅在开始时处理一次）
                 if (!id3_processed && bytes_left >= 10)
                 {
@@ -555,9 +581,6 @@ void Mp3OnlinePlayer::PlayAudioStream()
                     }
                     id3_processed = true;
                 }
-
-                // 释放chunk内存
-                heap_caps_free(chunk.data);
             }
         }
 
@@ -599,6 +622,13 @@ void Mp3OnlinePlayer::PlayAudioStream()
                 info_cb_(mp3_frame_info_.samprate, mp3_frame_info_.nChans, mp3_frame_info_.bitsPerSample, user_context_);
             }
 
+            while (stream_paused_.load(std::memory_order_acquire) && is_playing_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (!is_playing_) {
+                break;
+            }
+
             // 计算当前帧的持续时间(毫秒)
             int frame_duration_ms = (mp3_frame_info_.outputSamps * 1000) /
                                     (mp3_frame_info_.samprate * mp3_frame_info_.nChans);
@@ -611,6 +641,7 @@ void Mp3OnlinePlayer::PlayAudioStream()
                      mp3_frame_info_.samprate, mp3_frame_info_.nChans);
             // 播放to do
             output_cb_((uint8_t*)pcm_buffer, 2 * mp3_frame_info_.outputSamps, user_context_);
+            total_played += (size_t)(2 * mp3_frame_info_.outputSamps);
             if(player_state_ != music_player_state_t::MUSIC_PLAYER_STATE_PLAYING){
                 player_state_ = music_player_state_t::MUSIC_PLAYER_STATE_PLAYING;
                 event_cb_(music_player_state_t::MUSIC_PLAYER_STATE_PLAYING, user_context_);
@@ -655,7 +686,7 @@ void Mp3OnlinePlayer::ClearAudioBuffer()
     while (!audio_buffer_.empty())
     {
         AudioChunk chunk = audio_buffer_.front();
-        audio_buffer_.pop();
+        audio_buffer_.pop_front();
         if (chunk.data)
         {
             heap_caps_free(chunk.data);
@@ -725,4 +756,8 @@ size_t Mp3OnlinePlayer::SkipId3Tag(uint8_t *data, size_t size)
 
     ESP_LOGI(TAG, "Found ID3v2 tag, skipping %u bytes", (unsigned int)total_skip);
     return total_skip;
+}
+
+void Mp3OnlinePlayer::SetStreamPaused(bool paused) {
+    stream_paused_.store(paused, std::memory_order_release);
 }

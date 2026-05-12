@@ -59,10 +59,6 @@ Display* Board::GetDisplay() {
     return &display;
 }
 
-Camera* Board::GetCamera() {
-    return nullptr;
-}
-
 Led* Board::GetLed() {
     static NoLed led;
     return &led;
@@ -145,6 +141,7 @@ std::string Board::GetSystemInfoJson() {
 
     json += R"("partition_table": [)";
     esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, NULL);
+    bool wrote_partition = false;
     while (it) {
         const esp_partition_t *partition = esp_partition_get(it);
         json += R"({)";
@@ -152,15 +149,20 @@ std::string Board::GetSystemInfoJson() {
         json += R"("type":)" + std::to_string(partition->type) + R"(,)";
         json += R"("subtype":)" + std::to_string(partition->subtype) + R"(,)";
         json += R"("address":)" + std::to_string(partition->address) + R"(,)";
-        json += R"("size":)" + std::to_string(partition->size) + R"(},)";;
+        json += R"("size":)" + std::to_string(partition->size) + R"(},)";
+        wrote_partition = true;
         it = esp_partition_next(it);
     }
-    json.pop_back(); // Remove the last comma
+    if (wrote_partition) {
+        json.pop_back(); // Remove the last comma after the last partition object
+    }
     json += R"(],)";
 
     json += R"("ota":{)";
     auto ota_partition = esp_ota_get_running_partition();
-    json += R"("label":")" + std::string(ota_partition->label) + R"(")";
+    if (ota_partition != nullptr) {
+        json += R"("label":")" + std::string(ota_partition->label) + R"(")";
+    }
     json += R"(},)";
 
     // Append display info
@@ -175,8 +177,8 @@ std::string Board::GetSystemInfoJson() {
         json += R"("width":)" + std::to_string(display->width()) + R"(,)";
         json += R"("height":)" + std::to_string(display->height()) + R"(,)";
         json.pop_back(); // Remove the last comma
+        json += R"(},)";
     }
-    json += R"(},)";
 
     json += R"("board":)" + GetBoardJson();
 
@@ -191,11 +193,8 @@ std::string Board::GetBoardName() {
     std::string name = settings.GetString("name");
     settings.EraseKey("name");
 
-    auto app_desc = esp_app_get_description();
     name = SystemInfo::GetWifiName("qudou");
     settings.SetString("name", name);
-    
-    ESP_LOGI(TAG, "GetBoardName name=%s", name.c_str());
 
     return name;
 }

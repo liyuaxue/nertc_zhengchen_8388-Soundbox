@@ -1,7 +1,10 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <esp_heap_caps.h>
+#include <sdkconfig.h>
 #include <algorithm>
 #include <cstring>
+#include <functional>
 
 #if CONFIG_USE_AUDIO_PROCESSOR
 #include "processors/afe_audio_processor.h"
@@ -233,12 +236,41 @@ void AudioService::Start() {
     }, "audio_output", 2048, this, 4, &audio_output_task_handle_);
 #endif
 
-    /* Start the opus codec task */
-    xTaskCreate([](void* arg) {
-        AudioService* audio_service = (AudioService*)arg;
-        audio_service->OpusCodecTask();
-        vTaskDelete(NULL);
-    }, "opus_codec", 2048 * 13, this, 2, &opus_codec_task_handle_);
+    /* Start the opus codec task (large stack: prefer PSRAM-backed static stack on ESP32-S3) */
+    static constexpr uint32_t kOpusCodecStackBytes = 2048 * 13;
+    bool opus_started = false;
+#if CONFIG_SPIRAM
+    if (opus_codec_task_stack_ == nullptr) {
+        opus_codec_task_stack_ = (StackType_t*)heap_caps_malloc(kOpusCodecStackBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (opus_codec_task_static_ == nullptr) {
+        opus_codec_task_static_ = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (opus_codec_task_stack_ != nullptr && opus_codec_task_static_ != nullptr) {
+        opus_codec_task_handle_ = xTaskCreateStatic(
+            [](void* arg) {
+                AudioService* audio_service = (AudioService*)arg;
+                audio_service->OpusCodecTask();
+                vTaskDelete(NULL);
+            },
+            "opus_codec", kOpusCodecStackBytes, this, 2, opus_codec_task_stack_, opus_codec_task_static_);
+        if (opus_codec_task_handle_ != nullptr) {
+            opus_started = true;
+        } else {
+            heap_caps_free(opus_codec_task_stack_);
+            opus_codec_task_stack_ = nullptr;
+            heap_caps_free(opus_codec_task_static_);
+            opus_codec_task_static_ = nullptr;
+        }
+    }
+#endif
+    if (!opus_started) {
+        xTaskCreate([](void* arg) {
+            AudioService* audio_service = (AudioService*)arg;
+            audio_service->OpusCodecTask();
+            vTaskDelete(NULL);
+        }, "opus_codec", kOpusCodecStackBytes, this, 2, &opus_codec_task_handle_);
+    }
 
 #ifdef CONFIG_USE_AUDIO_CODEC_ENCODE_OPUS
     xTaskCreate([](void* arg) {
@@ -527,6 +559,7 @@ void AudioService::AudioOutputTask() {
 }
 
 void AudioService::OpusCodecTask() {
+    static bool s_opus_stack_hwm_logged = false;
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
         audio_queue_cv_.wait(lock, [this]() {
@@ -573,8 +606,14 @@ void AudioService::OpusCodecTask() {
                 lock.lock();
             }
             debug_statistics_.decode_count++;
+            if (!s_opus_stack_hwm_logged &&
+                (debug_statistics_.decode_count + debug_statistics_.encode_count) >= 64) {
+                s_opus_stack_hwm_logged = true;
+                ESP_LOGI(TAG, "opus_codec stack headroom (high water): %u (higher = more unused stack)",
+                         (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+            }
         }
-        
+
         /* Encode the audio to send queue */
         if (!audio_encode_queue_.empty() && audio_send_queue_.size() < max_send_packets_size_) {
             while(audio_encode_queue_.size() > MAX_ENCODE_TASKS_IN_QUEUE) {
@@ -608,6 +647,12 @@ void AudioService::OpusCodecTask() {
                 audio_testing_queue_.push_back(std::move(packet));
             }
             debug_statistics_.encode_count++;
+            if (!s_opus_stack_hwm_logged &&
+                (debug_statistics_.decode_count + debug_statistics_.encode_count) >= 64) {
+                s_opus_stack_hwm_logged = true;
+                ESP_LOGI(TAG, "opus_codec stack headroom (high water): %u (higher = more unused stack)",
+                         (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+            }
             lock.lock();
         }
     }
@@ -833,8 +878,15 @@ void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) {
 }
 
 void AudioService::PlaySound(const std::string_view& ogg) {
+    (void)PlaySound(ogg, [] { return true; });
+}
+
+bool AudioService::PlaySound(const std::string_view& ogg, std::function<bool()> should_continue) {
     if (!codec_) {
-        return;
+        return false;
+    }
+    if (!should_continue()) {
+        return false;
     }
     if (!codec_->output_enabled()) {
         esp_timer_stop(audio_power_timer_);
@@ -859,6 +911,9 @@ void AudioService::PlaySound(const std::string_view& ogg) {
     int opus_channels = 1;
 
     while (true) {
+        if (!should_continue()) {
+            return false;
+        }
         size_t pos = find_page(offset);
         if (pos == static_cast<size_t>(-1)) break;
         offset = pos;
@@ -931,10 +986,14 @@ void AudioService::PlaySound(const std::string_view& ogg) {
             packet->payload.resize(pkt_len);
             std::memcpy(packet->payload.data(), pkt_ptr, pkt_len);
             PushPacketToDecodeQueue(std::move(packet), true);
+            if (!should_continue()) {
+                return false;
+            }
         }
 
         offset = body_off + body_size;
     }
+    return true;
 }
 
 bool AudioService::IsIdle() {

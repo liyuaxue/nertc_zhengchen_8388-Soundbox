@@ -1,7 +1,6 @@
 #include "dah11_sensor.h"
 
 #include <esp_log.h>
-#include <driver/gpio.h>
 #include <esp_timer.h>
 #include <esp_log_level.h>
 #include <freertos/FreeRTOS.h>
@@ -12,102 +11,6 @@
 #include "mcp_server.h"
 
 static const char* TAG_DAH11 = "DHT11";
-
-// 简单的 DAH11/DHT11 单总线读取实现（阻塞式，约 5ms 内完成一次读取）
-
-static inline void delay_us(uint32_t us)
-{
-    int64_t start = esp_timer_get_time();
-    while ((esp_timer_get_time() - start) < us) {
-        // busy wait
-    }
-}
-
-static bool dah11_read_raw(uint8_t data[5])
-{
-    gpio_config_t io_conf = {};
-    io_conf.intr_type = GPIO_INTR_DISABLE;
-    io_conf.mode = GPIO_MODE_OUTPUT;
-    io_conf.pin_bit_mask = 1ULL << DAH11_DATA_GPIO;
-    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-    gpio_config(&io_conf);
-
-    // 主机拉低至少 18ms，启动信号
-    gpio_set_level(DAH11_DATA_GPIO, 0);
-    delay_us(20 * 1000);
-
-    // 拉高 20-40us
-    gpio_set_level(DAH11_DATA_GPIO, 1);
-    delay_us(40);
-
-    // 切换为输入，等待传感器响应
-    io_conf.mode = GPIO_MODE_INPUT;
-    io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
-    gpio_config(&io_conf);
-
-    uint32_t timeout_us = 200;
-    int64_t start = esp_timer_get_time();
-    // 等待传感器拉低
-    while (gpio_get_level(DAH11_DATA_GPIO) == 1) {
-        if (esp_timer_get_time() - start > timeout_us) {
-            ESP_LOGW(TAG_DAH11, "No response (wait low)");
-            return false;
-        }
-    }
-    // 传感器低电平 80us
-    start = esp_timer_get_time();
-    while (gpio_get_level(DAH11_DATA_GPIO) == 0) {
-        if (esp_timer_get_time() - start > 200) {
-            ESP_LOGW(TAG_DAH11, "Response low too long");
-            return false;
-        }
-    }
-    // 传感器高电平 80us
-    start = esp_timer_get_time();
-    while (gpio_get_level(DAH11_DATA_GPIO) == 1) {
-        if (esp_timer_get_time() - start > 200) {
-            ESP_LOGW(TAG_DAH11, "Response high too long");
-            return false;
-        }
-    }
-
-    // 开始读取 40bit 数据
-    for (int i = 0; i < 5; ++i) {
-        data[i] = 0;
-    }
-
-    for (int i = 0; i < 40; ++i) {
-        // 每一位先等低电平
-        start = esp_timer_get_time();
-        while (gpio_get_level(DAH11_DATA_GPIO) == 0) {
-            if (esp_timer_get_time() - start > 200) {
-                ESP_LOGW(TAG_DAH11, "Bit %d wait low timeout", i);
-                return false;
-            }
-        }
-        // 然后测高电平时间，>70us 表示 1，约 26-28us 表示 0
-        start = esp_timer_get_time();
-        while (gpio_get_level(DAH11_DATA_GPIO) == 1) {
-            if (esp_timer_get_time() - start > 150) {
-                break;
-            }
-        }
-        int64_t high_us = esp_timer_get_time() - start;
-        uint8_t bit = (high_us > 50) ? 1 : 0;
-        data[i / 8] <<= 1;
-        data[i / 8] |= bit;
-    }
-
-    // 校验和
-    uint8_t sum = data[0] + data[1] + data[2] + data[3];
-    if (sum != data[4]) {
-        ESP_LOGW(TAG_DAH11, "Checksum error: %u != %u", sum, data[4]);
-        return false;
-    }
-
-    return true;
-}
 
 Dah11Sensor::Dah11Sensor()
 {
@@ -146,6 +49,16 @@ Dah11Sensor::Dah11Sensor()
 }
 
 Dah11Sensor::~Dah11Sensor() = default;
+
+bool Dah11Sensor::GetCachedReading(float& temperature_c, float& humidity_percent) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!has_valid_data_) {
+        return false;
+    }
+    temperature_c = last_temperature_c_;
+    humidity_percent = last_humidity_percent_;
+    return true;
+}
 
 bool Dah11Sensor::ReadOnce(float& temperature_c, float& humidity_percent)
 {

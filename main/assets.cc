@@ -167,12 +167,12 @@ bool Assets::Apply() {
     if (cJSON_IsString(font)) {
         std::string fonts_text_file = font->valuestring;
         if (GetAssetData(fonts_text_file, ptr, size)) {
-            // Copy font data to RAM/PSRAM to avoid cache coherency issues
-            // when accessed from LVGL rendering task on Core 1
-            void* font_data_copy = heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+            void* font_data_copy = nullptr;
+#if CONFIG_SPIRAM
+            font_data_copy = heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+#endif
             if (font_data_copy == nullptr) {
-                // Try PSRAM if internal RAM fails
-                font_data_copy = heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+                font_data_copy = heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
             }
             if (font_data_copy == nullptr) {
                 ESP_LOGE(TAG, "Failed to allocate memory for font data (%zu bytes)", size);

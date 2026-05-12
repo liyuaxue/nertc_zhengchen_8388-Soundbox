@@ -5,6 +5,7 @@
 #include <esp_log.h>
 #include <algorithm>
 #include <esp_heap_caps.h>
+#include <sdkconfig.h>
 
 static const char* TAG = "RgbLightingLed";
 
@@ -18,10 +19,15 @@ RgbLightingLed::RgbLightingLed(gpio_num_t data_gpio, uint16_t led_count) {
     rgb_lighting_config_t cfg = {};
     cfg.data_gpio = data_gpio;
     cfg.led_count = led_count;
-    // Audio-reactive modes like VU_METER require a matrix mapping.
+    // Some audio-reactive / matrix-style modes require a 1D→matrix map.
     // Provide a simple 1D mapping for a vertical-bar style meter:
     // rows = led_count, cols = 1, map[r*cols + c] = r.
-    map_ = (int8_t*)heap_caps_calloc(led_count, sizeof(int8_t), MALLOC_CAP_8BIT);
+#if CONFIG_SPIRAM
+    map_ = (int8_t*)heap_caps_calloc(led_count, sizeof(int8_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+    if (map_ == nullptr) {
+        map_ = (int8_t*)heap_caps_calloc(led_count, sizeof(int8_t), MALLOC_CAP_8BIT);
+    }
     if (map_ != nullptr) {
         for (uint16_t i = 0; i < led_count; i++) {
             map_[i] = static_cast<int8_t>(i);
@@ -127,5 +133,26 @@ void RgbLightingLed::Clear() {
     if (!fx_) return;
     rgb_lighting_clear(fx_);
     rgb_lighting_show(fx_);
+}
+
+bool RgbLightingLed::IsManualOverride() const {
+    if (!fx_) {
+        return false;
+    }
+    return rgb_lighting_get_manual_override(fx_);
+}
+
+bool RgbLightingLed::TryGetManualSolidSample(uint8_t* r, uint8_t* g, uint8_t* b) const {
+    if (!fx_ || r == nullptr || g == nullptr || b == nullptr) {
+        return false;
+    }
+    rgb_lighting_color_t c{};
+    if (!rgb_lighting_get_manual_solid_sample(fx_, &c)) {
+        return false;
+    }
+    *r = c.r;
+    *g = c.g;
+    *b = c.b;
+    return true;
 }
 

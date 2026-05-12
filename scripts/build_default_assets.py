@@ -669,12 +669,12 @@ def get_text_font_path(builtin_text_font, xiaozhi_fonts_path):
     """
     if not builtin_text_font or 'basic' not in builtin_text_font:
         return None
-    
+
     # Convert from basic to common font name
     # e.g., font_puhui_basic_16_4 -> font_puhui_common_16_4.bin
     font_name = builtin_text_font.replace('basic', 'common') + '.bin'
     font_path = os.path.join(xiaozhi_fonts_path, 'cbin', font_name)
-    
+
     if os.path.exists(font_path):
         return font_path
     else:

@@ -59,7 +59,10 @@ void LvglGif::Start() {
 
     if (!timer_) {
         timer_ = lv_timer_create([](lv_timer_t* timer) {
-            LvglGif* gif_obj = static_cast<LvglGif*>(lv_timer_get_user_data(timer));
+            auto* gif_obj = static_cast<LvglGif*>(lv_timer_get_user_data(timer));
+            if (gif_obj == nullptr) {
+                return;
+            }
             gif_obj->NextFrame();
         }, 10, this);
     }
@@ -188,8 +191,9 @@ void LvglGif::NextFrame() {
 }
 
 void LvglGif::Cleanup() {
-    // Stop and delete timer
     if (timer_) {
+        lv_timer_pause(timer_);
+        lv_timer_set_user_data(timer_, nullptr);
         lv_timer_delete(timer_);
         timer_ = nullptr;
     }

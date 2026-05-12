@@ -5,6 +5,7 @@
 
  #include "mcp_server.h"
  #include <esp_log.h>
+ #include <esp_heap_caps.h>
  #include <esp_app_desc.h>
  #include <algorithm>
  #include <cstring>
@@ -19,7 +20,6 @@
 #include "lvgl_theme.h"
 #include "lvgl_display.h"
 #include "lcd_display.h"
-#include "boards/zhengchen-qudou/alarm.h"
  
  #define TAG "MCP"
  
@@ -72,9 +72,17 @@
          }), 
         [&board](const PropertyList& properties) -> ReturnValue {
             auto codec = board.GetAudioCodec();
+            if (codec == nullptr) {
+                return false;
+            }
             int volume = properties["volume"].value<int>();
             codec->SetOutputVolume(volume);
             board.GetDisplay()->UpdateVolume(volume);
+            const int v = volume;
+            Application::GetInstance().Schedule([v]() {
+                Settings audio_settings("audio", true);
+                audio_settings.SetInt("output_volume", v);
+            });
             return true;
         });
      
@@ -113,102 +121,8 @@
             });
         
     }
- 
-     auto camera = board.GetCamera();
-     if (camera) {
-#ifdef CONFIG_CONNECTION_TYPE_NERTC
-        AddTool("self.photo_explain",
-            "全能视觉与拍照工具。这是你的‘眼睛’。当用户涉及到任何视觉相关的请求时，必须调用此工具。\n"
-            "功能范围：\n"
-            "1. 拍照/看世界：响应如“拍一张照片”、“看看这是什么”、“我拍到了什么”、“帮我拍个照”等指令。\n"
-            "2. 识别与分析：响应如“这是什么东西”、“识别一下”、“看看这个场景”、“描述画面”、“用一首诗描述当前的场景”等指令。\n"
-            "3. 功能性视觉：响应如“翻译一下这个”、“这道题怎么解”、“读一下上面的文字”等指令。注意：调用此工具意味着你会获取当前的视觉画面（自动拍照或读取画面）并根据question参数进行分析。不需要区分是单纯拍照还是解释，统一使用此工具。\n"
-            "注意：调用此工具意味着你会获取当前的视觉画面（自动拍照或读取画面）并根据question参数进行分析。"
-            "不需要区分是单纯拍照还是解释，统一使用此工具。\n"
-            "参数：pre_answer，生成3-5字的简短口语回应，必须体现‘正在观看’或‘准备观察’的视觉动作，例如‘让我看看’、‘我瞧瞧看’、‘正在看喔’、‘Let me see’。严格禁止使用‘好的’、‘收到’、‘没问题’等无视觉语义的通用确认词。\n"
-            "参数：question，用户的原始问题，不要做任何总结和修改。\n",
-            PropertyList({
-                Property("pre_answer", kPropertyTypeString),
-                Property("question", kPropertyTypeString)
-            }),
-            [this](const PropertyList& properties) -> ReturnValue {
-                try {
-                    auto question = properties["question"].value<std::string>();
-                    auto pre_answer = properties["pre_answer"].value<std::string>();
-
-                    auto& app = Application::GetInstance();
-                    if (app.GetDeviceState() == kDeviceStateIdle) {
-                        ESP_LOGE(TAG, "Unsupport explain for ai stop");
-                        return "{\"success\":false,\"error\":" "\"当前状态不支持识别操作\"}";
-                    }
-
-                    std::string query = "围绕这个主题《" + question + "》，分析并描述你看到了什么。";
-                    app.PhotoExplain(query, pre_answer, false);
-                    return "{\"success\":true,\"message\":\"识别成功\"}";
-                } catch (const std::exception &e) {
-                    ESP_LOGE(TAG, "Error interpreting recent photo: %s", e.what());
-                    return "{\"success\":false,\"error\":\"" + std::string(e.what()) + "\"}";
-                }
-            });
-#else
-        AddTool("self.camera.take_photo",
-            "拍照并根据用户问题进行解释/分析。\n"
-            "适用场景：用户让你“看看/拍照/识别/描述画面”等。\n"
-            "参数：\n"
-            "- question：用户希望你结合照片回答的问题。\n"
-            "返回：\n"
-            "- 一个包含照片信息/解释结果的 JSON 对象。",
-            PropertyList({
-                Property("question", kPropertyTypeString)
-            }),
-            [camera](const PropertyList& properties) -> ReturnValue {
-                // Lower the priority to do the camera capture
-                TaskPriorityReset priority_reset(1);
-
-                if (!camera->Capture()) {
-                    throw std::runtime_error("Failed to capture photo");
-                }
-                auto question = properties["question"].value<std::string>();
-                return camera->Explain(question);
-            });
-#endif
-     }
  #endif
 
-     // Add alarm tool if alarm manager is available
-     auto alarm_manager = board.GetAlarmManager();
-     if (alarm_manager) {
-         AddTool("self.alarm.set_alarm",
-             "设置闹钟。只能设置一个闹钟，如果已有闹钟，新设置的闹钟会覆盖旧的。\n"
-             "参数说明：\n"
-             "- name: 闹钟名称（例如：\"起床\"、\"提醒\"等）\n"
-             "- seconds_from_now: 从现在开始多少秒后触发闹钟（必须大于0）\n"
-             "示例：设置一个60秒后触发的闹钟，名称为\"起床\"",
-             PropertyList({
-                 Property("name", kPropertyTypeString),
-                 Property("seconds_from_now", kPropertyTypeInteger, 1, 86400)  // 1秒到24小时
-             }),
-             [alarm_manager](const PropertyList& properties) -> ReturnValue {
-                 auto name = properties["name"].value<std::string>();
-                 int seconds = properties["seconds_from_now"].value<int>();
-                 
-                 AlarmError error = alarm_manager->SetAlarm("alarm", name, seconds, true);
-                 
-                 if (error == ALARM_ERROR_NONE) {
-                     std::vector<AlarmInfo> alarms;
-                     if (alarm_manager->GetAlarmList(alarms) && !alarms.empty()) {
-                         return "{\"success\":true,\"message\":\"闹钟设置成功\",\"alarm\":{\"name\":\"" + 
-                                alarms[0].name + "\",\"time\":\"" + alarms[0].format_time + "\"}}";
-                     }
-                     return "{\"success\":true,\"message\":\"闹钟设置成功\"}";
-                 } else if (error == ALARM_ERROR_INVALID_ALARM_TIME) {
-                     return "{\"success\":false,\"error\":\"无效的闹钟时间\"}";
-                 } else {
-                     return "{\"success\":false,\"error\":\"设置闹钟失败\"}";
-                 }
-             });
-     }
- 
      // Restore the original tools list to the end of the tools list
      tools_.insert(tools_.end(), original_tools.begin(), original_tools.end());
  }
@@ -336,30 +250,6 @@
                  return true;
              });
 
-        AddTool("self.chat_ui.set_mode",
-            "切换聊天UI样式（必须用于实现“聊天UI/样式切换/微信气泡聊天/长文本模式和普通模式切换”）。\n可选值：`default`（默认样式：底部字幕/普通模式）或 `wechat`（微信气泡样式：气泡列表/微信模式/长文本模式）。\n语义约定：用户提到“长文本模式/长对话模式/连续对话模式/微信模式/微信气泡模式”都等价于切换到 `wechat`；提到“普通模式/默认模式/底部字幕模式”等价于切换到 `default`。例如“切换长文本模式”“改成长对话模式”“换回普通模式”都应调用此工具。",
-            PropertyList({
-                Property("mode", kPropertyTypeString)
-            }),
-            [display](const PropertyList& properties) -> ReturnValue {
-                auto* lcd_display = dynamic_cast<LcdDisplay*>(display);
-                if (lcd_display == nullptr) {
-                    return false;
-                }
-
-                std::string mode = properties["mode"].value<std::string>();
-                std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-
-                if (mode == "wechat" || mode == "wechat_chat") {
-                    lcd_display->SetChatUIMode(LcdDisplay::ChatUIMode::Wechat);
-                    return true;
-                }
-
-                lcd_display->SetChatUIMode(LcdDisplay::ChatUIMode::Default);
-                return true;
-            });
          
         AddUserOnlyTool("self.screen.preview_image",
             "在屏幕上预览一张图片（通过 URL 下载后显示）。",
@@ -379,7 +269,13 @@
                  }
  
                  size_t content_length = http->GetBodyLength();
-                 char* data = (char*)heap_caps_malloc(content_length, MALLOC_CAP_8BIT);
+                 char* data = nullptr;
+#if CONFIG_SPIRAM
+                 data = (char*)heap_caps_malloc(content_length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+                 if (data == nullptr) {
+                     data = (char*)heap_caps_malloc(content_length, MALLOC_CAP_8BIT);
+                 }
                  if (data == nullptr) {
                      throw std::runtime_error("Failed to allocate memory for image: " + url);
                  }
@@ -452,24 +348,9 @@
      cJSON_Delete(json);
  }
  
- void McpServer::ParseCapabilities(const cJSON* capabilities) {
-     auto vision = cJSON_GetObjectItem(capabilities, "vision");
-     if (cJSON_IsObject(vision)) {
-         auto url = cJSON_GetObjectItem(vision, "url");
-         auto token = cJSON_GetObjectItem(vision, "token");
-         if (cJSON_IsString(url)) {
-             auto camera = Board::GetInstance().GetCamera();
-             if (camera) {
-                 std::string url_str = std::string(url->valuestring);
-                 std::string token_str;
-                 if (cJSON_IsString(token)) {
-                     token_str = std::string(token->valuestring);
-                 }
-                 camera->SetExplainUrl(url_str, token_str);
-             }
-         }
-     }
- }
+void McpServer::ParseCapabilities(const cJSON* capabilities) {
+    (void)capabilities;
+}
  
  void McpServer::ParseMessage(const cJSON* json) {
      // Check JSONRPC version

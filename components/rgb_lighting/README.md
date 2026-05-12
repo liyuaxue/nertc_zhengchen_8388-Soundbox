@@ -5,7 +5,7 @@
 - **单灯珠精确控制**（index 粒度）
 - **整条/全灭/刷新**
 - **全局亮度**（0..255）
-- **多种动态模式**（彗星拖尾、上推色带、彩虹流动、跑马灯、呼吸、随机闪烁、弹跳、火焰、VU 音柱、KITT 扫描、彩屑、节奏脉冲等）
+- **多种动态模式**（彗星拖尾、上推色带、彩虹流动、跑马灯、呼吸、随机闪烁、弹跳、火焰、KITT 扫描、彩屑、节奏脉冲等）
 - 可选 **按键（active-low）切换模式**（含消抖）
 
 ## 接入方式
@@ -81,7 +81,6 @@ ESP_ERROR_CHECK(rgb_lighting_start(fx, /*tick_ms*/ 20, /*prio*/ 5, /*stack*/ 409
 - `RGB_LIGHTING_MODE_BOUNCE`：弹跳点（1D）
 - `RGB_LIGHTING_MODE_COMET_RAINBOW`：彩虹彗星（1D）
 - `RGB_LIGHTING_MODE_FIRE`：火焰（1D）
-- `RGB_LIGHTING_MODE_VU_METER`：VU 音柱（需要 map + `set_level()`）
 - `RGB_LIGHTING_MODE_LARSON`：KITT 扫描灯（1D）
 - `RGB_LIGHTING_MODE_CONFETTI`：彩屑（1D，可用 `set_level()` 控制密度）
 - `RGB_LIGHTING_MODE_BEAT_PULSE`：节奏脉冲（1D，需要 `set_level()`）

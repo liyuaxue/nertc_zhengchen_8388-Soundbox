@@ -6,6 +6,8 @@
 #include <string>
 #include <algorithm>
 
+#include <sdkconfig.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_err.h>
 #include <esp_lvgl_port.h>
@@ -15,6 +17,7 @@
 
 // Use builtin fonts passed from CMake via BUILTIN_TEXT_FONT / BUILTIN_ICON_FONT
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT_SMALL);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
 LV_FONT_DECLARE(font_awesome_30_1);
 
@@ -25,11 +28,13 @@ OledDisplay::OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handl
     height_ = height;
 
     auto text_font = std::make_shared<LvglBuiltInFont>(&BUILTIN_TEXT_FONT);
+    auto small_text_font = std::make_shared<LvglBuiltInFont>(&BUILTIN_TEXT_FONT_SMALL);
     auto icon_font = std::make_shared<LvglBuiltInFont>(&BUILTIN_ICON_FONT);
     auto large_icon_font = std::make_shared<LvglBuiltInFont>(&font_awesome_30_1);
     
     auto dark_theme = new LvglTheme("dark");
     dark_theme->set_text_font(text_font);
+    dark_theme->set_small_text_font(small_text_font);
     dark_theme->set_icon_font(icon_font);
     dark_theme->set_large_icon_font(large_icon_font);
 
@@ -43,6 +48,9 @@ OledDisplay::OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handl
     port_cfg.task_stack = 6144;
 #if CONFIG_SOC_CPU_CORES_NUM > 1
     port_cfg.task_affinity = 1;
+#endif
+#if CONFIG_SPIRAM
+    port_cfg.task_stack_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 #endif
     lvgl_port_init(&port_cfg);
 

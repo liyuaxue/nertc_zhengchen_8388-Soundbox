@@ -13,10 +13,16 @@ set(SOURCES "audio/audio_codec.cc"
             "display/clock_desktop_ui.cc"
             "display/settings_page_ui.cc"
             "display/music_player_ui.cc"
+            "display/schedule_alarm_ui.cc"
+            "display/light_control_ui.cc"
+            "display/perpetual_calendar_ui.cc"
+            "display/white_noise_ui.cc"
             "display/time_font/time_font.c"
+            "display/time_font/wnl_font.c"
             "display/lvgl_display/lvgl_display.cc"
             "display/lvgl_display/emoji_collection.cc"
             "display/lvgl_display/lvgl_theme.cc"
+            "display/lvgl_display/lvgl_ui_styles.cc"
             "display/lvgl_display/lvgl_font.cc"
             "display/lvgl_display/lvgl_image.cc"
             "display/esp_lcd_panel_st7789_fix.c"
@@ -32,6 +38,7 @@ set(SOURCES "audio/audio_codec.cc"
             "application.cc"
             "ota.cc"
             "settings.cc"
+            "music_rgb_lighting_prefs.cc"
             "device_state_event.cc"
             "assets.cc"
             "main.cc"
@@ -39,10 +46,18 @@ set(SOURCES "audio/audio_codec.cc"
 
 set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols")
 
+if(CONFIG_ENABLE_SCHEDULE_REMINDER)
+    list(APPEND INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/features/schedule_reminder")
+    list(APPEND SOURCES "features/schedule_reminder/schedule_reminder.cc")
+    if(CONFIG_ENABLE_SCHEDULE_MCP_TOOLS)
+        list(APPEND SOURCES "features/schedule_reminder/schedule_manager.cc")
+    endif()
+endif()
+
 # Add board common files
 file(GLOB BOARD_COMMON_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/boards/common/*.cc)
-# esp_video.cc 仅在选择 USB UVC 时参与编译，用 FILTER 排除避免路径格式问题
 list(FILTER BOARD_COMMON_SOURCES EXCLUDE REGEX ".*[\\\\/]esp_video\\.cc$")
+list(FILTER BOARD_COMMON_SOURCES EXCLUDE REGEX ".*[\\\\/]esp32_camera\\.cc$")
 list(APPEND SOURCES ${BOARD_COMMON_SOURCES})
 list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/common)
 
@@ -60,13 +75,13 @@ function(find_component_by_pattern PATTERN COMPONENT_VAR PATH_VAR)
 endfunction()
 
 
-# Add board files according to BOARD_TYPE
-# Set default assets if the board uses partition table V2
 if(CONFIG_BOARD_TYPE_ZHENGCHEN_QUDOU)
     set(BOARD_TYPE "zhengchen-qudou")
     set(BUILTIN_TEXT_FONT font_puhui_20_4)
     set(BUILTIN_ICON_FONT font_awesome_20_4)
 endif()
+
+set(BUILTIN_TEXT_FONT_SMALL font_puhui_14_1)
 
 file(GLOB BOARD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.cc
@@ -96,9 +111,6 @@ if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4)
     list(APPEND SOURCES "audio/wake_words/afe_wake_word.cc")
     list(APPEND SOURCES "audio/wake_words/custom_wake_word.cc")
     list(APPEND SOURCES "audio/wake_words/nertc_afe_wake_word.cc")
-    if(CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE)
-        list(APPEND SOURCES "boards/common/esp_video.cc")
-    endif()
 else()
     list(APPEND SOURCES "audio/wake_words/esp_wake_word.cc")
 endif()
@@ -224,9 +236,10 @@ if(CONFIG_IDF_TARGET_ESP32)
                              )
 endif()
 
-# Add emo_gif source files directly
+# Add emo_gif source files directly (root *.c and constellation/*.c)
 file(GLOB EMO_GIF_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/display/emo_gif/*.c")
-list(APPEND SOURCES ${EMO_GIF_SOURCES})
+file(GLOB EMO_GIF_CONSTELLATION_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/display/emo_gif/constellation/*.c")
+list(APPEND SOURCES ${EMO_GIF_SOURCES} ${EMO_GIF_CONSTELLATION_SOURCES})
 
 idf_component_register(SRCS ${SOURCES}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
@@ -242,6 +255,7 @@ endif()
 target_compile_definitions(${COMPONENT_LIB}
                     PRIVATE BOARD_TYPE=\"${BOARD_TYPE}\" BOARD_NAME=\"${BOARD_NAME}\"
                     PRIVATE BUILTIN_TEXT_FONT=${BUILTIN_TEXT_FONT} BUILTIN_ICON_FONT=${BUILTIN_ICON_FONT}
+                    PRIVATE BUILTIN_TEXT_FONT_SMALL=${BUILTIN_TEXT_FONT_SMALL}
                     )
 if(DEFAULT_WIFI_SSID)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE

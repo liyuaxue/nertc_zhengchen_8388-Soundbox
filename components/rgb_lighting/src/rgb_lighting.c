@@ -5,12 +5,27 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "esp_heap_caps.h"
+#include "sdkconfig.h"
 
 #include "rgb_strip.h"
+
+static const char *TAG = "rgb_lighting";
+
+#if CONFIG_SPIRAM
+static inline uint32_t rgb_fb_heap_caps(void) {
+    return MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+}
+#else
+static inline uint32_t rgb_fb_heap_caps(void) {
+    return MALLOC_CAP_DEFAULT;
+}
+#endif
 
 typedef struct {
     rgb_lighting_color_t c;
@@ -18,6 +33,8 @@ typedef struct {
 
 struct rgb_lighting_t {
     rgb_strip_t strip;
+    SemaphoreHandle_t strip_mutex;
+    SemaphoreHandle_t task_exited_sem;
 
     // config
     const int8_t *map;
@@ -49,7 +66,6 @@ struct rgb_lighting_t {
     uint8_t breathe;
     int breathe_dir;
     uint8_t *fire_heat; // length = led_count
-    uint8_t vu_peak;    // peak hold (0..rows)
 
     // task + button queue
     TaskHandle_t task;
@@ -99,14 +115,28 @@ static void fb_decay(rgb_lighting_t *ctx, uint8_t decay_0_255) {
 }
 
 static esp_err_t fb_flush(rgb_lighting_t *ctx) {
+    if (!ctx || !ctx->strip_mutex) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(ctx->strip_mutex, portMAX_DELAY);
+    esp_err_t err = ESP_OK;
     if (!ctx->power_on) {
-        return rgb_strip_clear(&ctx->strip);
+        err = rgb_strip_clear(&ctx->strip);
+        xSemaphoreGive(ctx->strip_mutex);
+        return err;
     }
     for (uint16_t i = 0; i < ctx->led_count; i++) {
         rgb_lighting_color_t s = rgb_scale(ctx->fb[i].c, ctx->brightness);
-        ESP_ERROR_CHECK(rgb_strip_set_pixel(&ctx->strip, i, (rgb_color_t){ .r = s.r, .g = s.g, .b = s.b }));
+        err = rgb_strip_set_pixel(&ctx->strip, i, (rgb_color_t){ .r = s.r, .g = s.g, .b = s.b });
+        if (err != ESP_OK) {
+            break;
+        }
     }
-    return rgb_strip_refresh(&ctx->strip);
+    if (err == ESP_OK) {
+        err = rgb_strip_refresh(&ctx->strip);
+    }
+    xSemaphoreGive(ctx->strip_mutex);
+    return err;
 }
 
 static bool has_matrix(const rgb_lighting_t *ctx) {
@@ -135,7 +165,6 @@ static void clear_state(rgb_lighting_t *ctx) {
     if (ctx->fire_heat) {
         memset(ctx->fire_heat, 0, ctx->led_count);
     }
-    ctx->vu_peak = 0;
 }
 
 static void IRAM_ATTR btn_isr(void *arg) {
@@ -340,45 +369,6 @@ static void render_mode(rgb_lighting_t *ctx) {
             break;
         }
 
-        case RGB_LIGHTING_MODE_VU_METER: {
-            if (!has_matrix(ctx)) break;
-            // Level-driven vertical bar per column, with a peak hold.
-            decay = 190;
-            fb_decay(ctx, decay);
-
-            uint8_t rows = ctx->rows;
-            uint8_t cols = ctx->cols;
-            uint8_t bar = (uint8_t)(((uint16_t)ctx->level * rows) >> 8); // 0..rows
-            if (bar >= rows) bar = (rows == 0) ? 0 : (uint8_t)(rows - 1);
-
-            // Peak hold falls slowly.
-            if (bar > ctx->vu_peak) ctx->vu_peak = bar;
-            else if (ctx->vu_peak > 0) ctx->vu_peak--;
-
-            for (uint8_t c = 0; c < cols; c++) {
-                for (uint8_t r = 0; r < rows; r++) {
-                    // r=0 is bottom visual row
-                    int8_t idx = map_at(ctx, (uint8_t)(rows - 1 - r), c);
-                    if (idx < 0) continue;
-
-                    if (r <= bar) {
-                        // bottom green -> top red
-                        uint8_t t = (uint8_t)((r * 255) / (rows ? (rows - 1) : 1));
-                        rgb_lighting_color_t col = wheel((uint8_t)(96 - t / 2));
-                        ctx->fb[(uint16_t)idx].c = rgb_add(ctx->fb[(uint16_t)idx].c, rgb_scale(col, 220));
-                    }
-                }
-                // draw peak as white pixel on top of the bar
-                if (ctx->vu_peak > 0 && ctx->vu_peak < rows) {
-                    int8_t pidx = map_at(ctx, (uint8_t)(rows - 1 - ctx->vu_peak), c);
-                    if (pidx >= 0) {
-                        ctx->fb[(uint16_t)pidx].c = rgb_add(ctx->fb[(uint16_t)pidx].c, (rgb_lighting_color_t){ .r = 255, .g = 255, .b = 255 });
-                    }
-                }
-            }
-            break;
-        }
-
         case RGB_LIGHTING_MODE_LARSON: {
             decay = 210;
             fb_decay(ctx, decay);
@@ -432,7 +422,7 @@ esp_err_t rgb_lighting_tick(rgb_lighting_t *ctx) {
     }
 
     if (!ctx->power_on) {
-        return rgb_strip_clear(&ctx->strip);
+        return fb_flush(ctx);
     }
 
     render_mode(ctx);
@@ -444,6 +434,9 @@ static void lighting_task(void *arg) {
     while (ctx && ctx->running) {
         rgb_lighting_tick(ctx);
         vTaskDelay(pdMS_TO_TICKS(ctx->tick_ms ? ctx->tick_ms : 20));
+    }
+    if (ctx && ctx->task_exited_sem) {
+        xSemaphoreGive(ctx->task_exited_sem);
     }
     vTaskDelete(NULL);
 }
@@ -467,6 +460,12 @@ esp_err_t rgb_lighting_start(rgb_lighting_t *ctx, uint32_t tick_ms, int task_pri
 esp_err_t rgb_lighting_stop(rgb_lighting_t *ctx) {
     if (!ctx) return ESP_ERR_INVALID_ARG;
     ctx->running = false;
+    if (ctx->task != NULL && ctx->task_exited_sem != NULL) {
+        if (xSemaphoreTake(ctx->task_exited_sem, pdMS_TO_TICKS(5000)) != pdTRUE) {
+            ESP_LOGW(TAG, "lighting task exit timeout (strip may still be in use)");
+        }
+        ctx->task = NULL;
+    }
     return ESP_OK;
 }
 
@@ -490,20 +489,29 @@ esp_err_t rgb_lighting_init(rgb_lighting_t **out, const rgb_lighting_config_t *c
     ctx->primary_color = (rgb_lighting_color_t){ .r = 0, .g = 96, .b = 0 }; // default green
     ctx->mode = (cfg->start_mode < RGB_LIGHTING_MODE_COUNT) ? cfg->start_mode : RGB_LIGHTING_MODE_PUSH_STRIPES_UP;
 
-    ctx->fb = (fb_px_t *)heap_caps_calloc(ctx->led_count, sizeof(fb_px_t), MALLOC_CAP_DEFAULT);
+    ctx->fb = (fb_px_t *)heap_caps_calloc(ctx->led_count, sizeof(fb_px_t), rgb_fb_heap_caps());
+    if (!ctx->fb) {
+        ctx->fb = (fb_px_t *)heap_caps_calloc(ctx->led_count, sizeof(fb_px_t), MALLOC_CAP_DEFAULT);
+    }
     if (!ctx->fb) {
         heap_caps_free(ctx);
         return ESP_ERR_NO_MEM;
     }
 
-    ctx->fb_tmp = (fb_px_t *)heap_caps_calloc(ctx->led_count, sizeof(fb_px_t), MALLOC_CAP_DEFAULT);
+    ctx->fb_tmp = (fb_px_t *)heap_caps_calloc(ctx->led_count, sizeof(fb_px_t), rgb_fb_heap_caps());
+    if (!ctx->fb_tmp) {
+        ctx->fb_tmp = (fb_px_t *)heap_caps_calloc(ctx->led_count, sizeof(fb_px_t), MALLOC_CAP_DEFAULT);
+    }
     if (!ctx->fb_tmp) {
         heap_caps_free(ctx->fb);
         heap_caps_free(ctx);
         return ESP_ERR_NO_MEM;
     }
 
-    ctx->fire_heat = (uint8_t *)heap_caps_calloc(ctx->led_count, sizeof(uint8_t), MALLOC_CAP_DEFAULT);
+    ctx->fire_heat = (uint8_t *)heap_caps_calloc(ctx->led_count, sizeof(uint8_t), rgb_fb_heap_caps());
+    if (!ctx->fire_heat) {
+        ctx->fire_heat = (uint8_t *)heap_caps_calloc(ctx->led_count, sizeof(uint8_t), MALLOC_CAP_DEFAULT);
+    }
     if (!ctx->fire_heat) {
         heap_caps_free(ctx->fb_tmp);
         heap_caps_free(ctx->fb);
@@ -511,8 +519,32 @@ esp_err_t rgb_lighting_init(rgb_lighting_t **out, const rgb_lighting_config_t *c
         return ESP_ERR_NO_MEM;
     }
 
+    ctx->strip_mutex = xSemaphoreCreateMutex();
+    ctx->task_exited_sem = xSemaphoreCreateBinary();
+    if (ctx->strip_mutex == NULL || ctx->task_exited_sem == NULL) {
+        if (ctx->strip_mutex) {
+            vSemaphoreDelete(ctx->strip_mutex);
+            ctx->strip_mutex = NULL;
+        }
+        if (ctx->task_exited_sem) {
+            vSemaphoreDelete(ctx->task_exited_sem);
+            ctx->task_exited_sem = NULL;
+        }
+        heap_caps_free(ctx->fire_heat);
+        heap_caps_free(ctx->fb_tmp);
+        heap_caps_free(ctx->fb);
+        heap_caps_free(ctx);
+        return ESP_ERR_NO_MEM;
+    }
+
+    xSemaphoreTake(ctx->strip_mutex, portMAX_DELAY);
     esp_err_t err = rgb_strip_init(&ctx->strip, cfg->data_gpio, cfg->led_count);
+    xSemaphoreGive(ctx->strip_mutex);
     if (err != ESP_OK) {
+        vSemaphoreDelete(ctx->strip_mutex);
+        ctx->strip_mutex = NULL;
+        vSemaphoreDelete(ctx->task_exited_sem);
+        ctx->task_exited_sem = NULL;
         heap_caps_free(ctx->fire_heat);
         heap_caps_free(ctx->fb_tmp);
         heap_caps_free(ctx->fb);
@@ -548,8 +580,20 @@ esp_err_t rgb_lighting_deinit(rgb_lighting_t *ctx) {
     if (ctx->button_gpio != GPIO_NUM_NC) {
         gpio_isr_handler_remove(ctx->button_gpio);
     }
-    rgb_strip_clear(&ctx->strip);
-    rgb_strip_deinit(&ctx->strip);
+    if (ctx->strip_mutex != NULL) {
+        xSemaphoreTake(ctx->strip_mutex, portMAX_DELAY);
+        rgb_strip_clear(&ctx->strip);
+        rgb_strip_deinit(&ctx->strip);
+        xSemaphoreGive(ctx->strip_mutex);
+        vSemaphoreDelete(ctx->strip_mutex);
+        ctx->strip_mutex = NULL;
+    } else {
+        rgb_strip_deinit(&ctx->strip);
+    }
+    if (ctx->task_exited_sem != NULL) {
+        vSemaphoreDelete(ctx->task_exited_sem);
+        ctx->task_exited_sem = NULL;
+    }
     if (ctx->btn_queue) vQueueDelete(ctx->btn_queue);
     if (ctx->fb_tmp) heap_caps_free(ctx->fb_tmp);
     if (ctx->fb) heap_caps_free(ctx->fb);
@@ -560,12 +604,20 @@ esp_err_t rgb_lighting_deinit(rgb_lighting_t *ctx) {
 
 esp_err_t rgb_lighting_set_power(rgb_lighting_t *ctx, bool on) {
     if (!ctx) return ESP_ERR_INVALID_ARG;
-    ctx->power_on = on;
-    if (!on) {
-        for (uint16_t i = 0; i < ctx->led_count; i++) ctx->fb[i].c = (rgb_lighting_color_t){0};
-        return rgb_strip_clear(&ctx->strip);
+    if (ctx->strip_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
-    return ESP_OK;
+    xSemaphoreTake(ctx->strip_mutex, portMAX_DELAY);
+    ctx->power_on = on;
+    esp_err_t err = ESP_OK;
+    if (!on) {
+        for (uint16_t i = 0; i < ctx->led_count; i++) {
+            ctx->fb[i].c = (rgb_lighting_color_t){0};
+        }
+        err = rgb_strip_clear(&ctx->strip);
+    }
+    xSemaphoreGive(ctx->strip_mutex);
+    return err;
 }
 
 bool rgb_lighting_get_power(rgb_lighting_t *ctx) {
@@ -649,5 +701,20 @@ rgb_lighting_mode_t rgb_lighting_get_mode(rgb_lighting_t *ctx) {
 esp_err_t rgb_lighting_next_mode(rgb_lighting_t *ctx) {
     if (!ctx) return ESP_ERR_INVALID_ARG;
     return rgb_lighting_set_mode(ctx, (rgb_lighting_mode_t)((ctx->mode + 1) % RGB_LIGHTING_MODE_COUNT));
+}
+
+bool rgb_lighting_get_manual_override(rgb_lighting_t *ctx) {
+    return ctx ? ctx->manual_override : false;
+}
+
+bool rgb_lighting_get_manual_solid_sample(rgb_lighting_t *ctx, rgb_lighting_color_t *out) {
+    if (!ctx || !out) {
+        return false;
+    }
+    if (!ctx->manual_override || ctx->led_count == 0) {
+        return false;
+    }
+    *out = ctx->fb[0].c;
+    return true;
 }
 

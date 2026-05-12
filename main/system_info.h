@@ -17,7 +17,8 @@ public:
     static std::string GetUserAgent();
     static esp_err_t PrintTaskCpuUsage(TickType_t xTicksToWait);
     static void PrintTaskList();
-    static void PrintHeapStats();
+    /** @param label optional tag for logs (e.g. boot phase); nullptr uses default tag line */
+    static void PrintHeapStats(const char* label = nullptr);
 };
 
 #endif // _SYSTEM_INFO_H_
